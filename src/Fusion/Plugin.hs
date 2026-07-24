@@ -107,6 +107,7 @@ import Fusion.Plugin.Fuse
     )
 import Fusion.Plugin.Inspect
     ( fusionReport
+    , adviseInlinePragmas
     )
 
 #define DUMP_CORE_PASSES_FM Map.Map String DumpCorePasses
@@ -602,7 +603,15 @@ install args todos
                       in CoreDoPluginPass mesg
                             (fusionReport mesg ReportSilent False options)
                     ]
+        -- Advise INLINE/INLINABLE on user bindings whose signature consumes or
+        -- returns a fusible type. Runs at the very front of the pipeline, before
+        -- the simplifier and worker/wrapper, so it sees only the user's own
+        -- top-level binders (no $w workers, floated lvl, or specializations).
+        let adviseInline =
+                CoreDoPluginPass "Advise INLINE on fusible signatures"
+                    adviseInlinePragmas
         return $
+            (adviseInline :) $
             insertDumpPasses
                 (optionsVerbosityLevel options /= ReportSilent)
                 (optionsDumpCore options) dumpPassesRef $

@@ -2,6 +2,7 @@
 
 module Fusion.Plugin.Inspect
     ( fusionReport
+    , adviseInlinePragmas
     )
 where
 
@@ -52,6 +53,11 @@ import CoreStats (exprStats, CoreStats(cs_tm))
 -- Source notes
 #if MIN_VERSION_ghc(9,10,0)
 import GHC.Types.Tickish (CoreTickish, GenTickish(SourceNote))
+#endif
+
+-- Linear-types multiplicity on function args and data-con fields (GHC 9.0+)
+#if MIN_VERSION_ghc(9,0,0)
+import GHC.Core.Multiplicity (scaledThing)
 #endif
 
 import Fusion.Plugin.Types
@@ -2429,5 +2435,126 @@ fusionReport mesg reportMode runInspect opts guts = do
                         dflags anns iAnns
                         pkgName modName liveBndrs allBinds (NonRec b expr))
                 bs
+
+-------------------------------------------------------------------------------
+-- Advise INLINE/INLINABLE from the type signature (early, pre-simplifier)
+-------------------------------------------------------------------------------
+
+-- | Split a binding's type into its argument types and the final result type,
+-- peeling leading @forall@s first. Dictionary (constraint) arguments are left
+-- in the argument list; a dictionary type never reaches a fusible type, so it
+-- is harmless there.
+sigArgsRes :: Type -> ([Type], Type)
+sigArgsRes ty =
+#if MIN_VERSION_ghc(9,0,0)
+    let (args, res) = splitFunTys (dropForAlls ty)
+    in (map scaledThing args, res)
+#else
+    splitFunTys (dropForAlls ty)
+#endif
+
+-- | A data constructor's value field types as plain 'Type's, dropping the
+-- linear-types multiplicity that GHC 9.0+ attaches to 'dataConOrigArgTys'.
+dataConFieldTypes :: DataCon -> [Type]
+dataConFieldTypes dc =
+#if MIN_VERSION_ghc(9,0,0)
+    map scaledThing (dataConOrigArgTys dc)
+#else
+    dataConOrigArgTys dc
+#endif
+
+-- | A constraint\/dictionary type -- its head is a class 'TyCon'. A dictionary
+-- is never a fusion value, so such types are excluded from the signature
+-- analysis: this drops the desugarer's dictionary bindings (e.g. @$dFunctor@,
+-- instance dfuns) whose result is a class predicate, and dictionary /arguments/
+-- (e.g. a @Functor (Stream m)@ dict) that would otherwise look fusible only
+-- because the class's methods structurally mention a fusible type.
+isDictType :: Type -> Bool
+isDictType t =
+    case tyConAppTyConPicky_maybe t of
+        Just tc -> isClassTyCon tc
+        Nothing -> False
+
+-- | The 'Fuse'-annotated 'TyCon's reachable from a type: those appearing in it
+-- syntactically, or -- for a non-annotated algebraic 'TyCon' it mentions --
+-- inside the field types of that 'TyCon's data constructors, transitively.
+--
+-- This is the signature-level realization of "fusible": a type is fusible if it
+-- is directly 'Fuse'-annotated, boxes a fusible type, or boxes a function that
+-- consumes\/returns a fusible type. The latter two fall out of the same walk:
+-- 'tyConsOfType' already descends a data constructor's field types, including
+-- function-typed fields, so unfolding a wrapper 'TyCon' one level and recursing
+-- surfaces a fusible type hidden in its definition (e.g. a @Step@ inside an
+-- @Unfold@'s stepper). The visited set bounds the walk on recursive types.
+-- Class 'TyCon's are not unfolded -- a dictionary does not carry a fusible
+-- value.
+reachableFusibleTyCons :: UNIQ_FM -> Type -> [TyCon]
+reachableFusibleTyCons anns ty =
+    go (nonDetEltsUniqSet (tyConsOfType ty)) emptyUniqSet []
+
+    where
+
+    isFuse tc = isJust (lookupUFM anns (getName tc))
+
+    go [] _ acc = acc
+    go (tc : tcs) seen acc
+        | tc `elementOfUniqSet` seen = go tcs seen acc
+        | isFuse tc = go tcs (addOneToUniqSet seen tc) (tc : acc)
+        | isAlgTyCon tc && not (isClassTyCon tc) =
+            let fieldTys = concatMap dataConFieldTypes (tyConDataCons tc)
+                more = concatMap (nonDetEltsUniqSet . tyConsOfType) fieldTys
+            in go (more ++ tcs) (addOneToUniqSet seen tc) acc
+        | otherwise = go tcs (addOneToUniqSet seen tc) acc
+
+-- | Early Core pass (prepended to the pipeline, so it runs before the
+-- simplifier -- binders are still the user's own, with no worker\/wrapper
+-- split, no floated @lvl@, no specializations): advise adding an
+-- @INLINE@\/@INLINABLE@ pragma to any top-level binding whose type signature
+-- consumes (has a fusible argument) or returns (has a fusible result) a
+-- 'Fuse'-annotated type but that carries no such pragma. Such a binding must be
+-- inlined at its call site for the fusible boundary to fuse.
+--
+-- Decided purely from the signature -- we do not inspect the RHS -- since a
+-- user binding always has an (explicit or inferred) type. The note is printed
+-- unconditionally (not gated on verbosity) and is a no-op when the module
+-- references no fusible type. Implicit binders (instance dictionaries, type-rep,
+-- data-con workers) are skipped via 'isImplicitId'; recursive bindings (a 'Rec'
+-- group) are skipped because 'INLINE' cannot fire on a self-recursive function.
+adviseInlinePragmas :: ModGuts -> CoreM ModGuts
+adviseInlinePragmas guts = do
+    anns <- FMAP_SND getAnnotations deserializeWithData guts
+    when (anyUFM (any (== Fuse)) anns) $
+        mapM_ (adviseBind anns) (mg_binds guts)
+    return guts
+
+    where
+
+    adviseBind _ (Rec _) = return ()
+    adviseBind anns (NonRec b _)
+        | isImplicitId b = return ()
+        | isAnyInlinePragma (idInlinePragma b) = return ()
+        | otherwise =
+            let (argTys, resTy) = sigArgsRes (idType b)
+                -- Dictionary/constraint types are not fusion values; exclude
+                -- them so dictionary bindings (result a class predicate) and
+                -- dictionary arguments do not trigger a spurious advisory.
+                consumed =
+                    DL.nub (concatMap (reachableFusibleTyCons anns)
+                                (filter (not . isDictType) argTys))
+                returned
+                    | isDictType resTy = []
+                    | otherwise = reachableFusibleTyCons anns resTy
+                what =
+                    DL.intercalate " and "
+                        $ ["consumes fusible argument(s)" | not (null consumed)]
+                       ++ ["returns a fusible result" | not (null returned)]
+                names =
+                    DL.nub (map qualifiedTyConName (consumed ++ returned))
+            in when (not (null consumed) || not (null returned)) $
+                   putMsgS $ "fusion-plugin: " ++ binderDisplayName b
+                           ++ ": note: " ++ what
+                           ++ " [" ++ DL.intercalate ", " names ++ "]"
+                           ++ " but has no INLINE/INLINABLE pragma -- add"
+                           ++ " INLINE or INLINABLE so it can fuse."
 
 #endif
