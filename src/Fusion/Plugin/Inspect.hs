@@ -1621,9 +1621,6 @@ reportInspected
                     ni <- normConstructions localTyCons inspectUnboxed
                             (binderDisplayName b) inspectFused anns d
                     r <- go calls ni
-                    -- Advisory only: references to fusible values that fusion
-                    -- would try to inline away. Not counted as a violation, but
-                    -- the returned flag lets the caller dump the Core for it.
                     adv <- warnConsumedFusible ni
                     return (r, adv))
                 (lookupBinderAnn b constrAnns)
@@ -1833,9 +1830,7 @@ reportInspected
                     ++ " occurs only where it is not reported:"
                 putMsgS $ DL.intercalate "\n" $ DL.nub $ map showHit ofType
 
-    -- Returns 'True' if any consumed-but-not-constructed fusible type was
-    -- reported, so the caller can dump the Core even though this is not a
-    -- violation.
+    -- See consumedFusibleTyCons.
     warnConsumedFusible ni = do
         let excluded = niExclusion ni
             tycons = DL.nub
