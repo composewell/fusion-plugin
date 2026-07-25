@@ -2501,25 +2501,87 @@ reachableFusibleTyCons anns ty =
             in go (more ++ tcs) (addOneToUniqSet seen tc) acc
         | otherwise = go tcs (addOneToUniqSet seen tc) acc
 
+-- | The 'Fuse'-annotated 'TyCon's that a type signature /consumes/ (reachable
+-- from an argument type) and /returns/ (reachable from the result type), as
+-- @(consumed, returned)@.
+--
+-- Dictionary\/constraint types are not fusion values, so they are dropped on
+-- both sides: this excludes dictionary bindings (whose result is a class
+-- predicate, e.g. an instance dfun) and dictionary /arguments/ (e.g. a
+-- @Functor (Stream m)@ dict) that would otherwise look fusible only because the
+-- class's methods structurally mention a fusible type.
+fusibleSigTyCons :: UNIQ_FM -> Type -> ([TyCon], [TyCon])
+fusibleSigTyCons anns ty =
+    let (argTys, resTy) = sigArgsRes ty
+        consumed =
+            DL.nub (concatMap (reachableFusibleTyCons anns)
+                        (filter (not . isDictType) argTys))
+        returned
+            | isDictType resTy = []
+            | otherwise = reachableFusibleTyCons anns resTy
+    in (consumed, returned)
+
+-- | Render what 'fusibleSigTyCons' found, e.g. @\"consumes fusible argument(s)
+-- and returns a fusible result [Streamly.Data.Stream.Stream]\"@.
+fusibleSigDesc :: ([TyCon], [TyCon]) -> String
+fusibleSigDesc (consumed, returned) =
+    let what =
+            DL.intercalate " and "
+                $ ["consumes fusible argument(s)" | not (null consumed)]
+               ++ ["returns a fusible result" | not (null returned)]
+        names = DL.nub (map qualifiedTyConName (consumed ++ returned))
+    in what ++ " [" ++ DL.intercalate ", " names ++ "]"
+
+-- | All 'Var' occurrences in a Core program, including references to imported
+-- ids (which are /not/ free variables as far as GHC's @exprFreeVars@ is
+-- concerned).
+bindsVarOccs :: [CoreBind] -> VarSet
+bindsVarOccs = unionManyUniqSets . map go
+
+    where
+
+    go (NonRec _ e) = exprVarOccs e
+    go (Rec bs) = unionManyUniqSets (map (exprVarOccs . snd) bs)
+
 -- | Early Core pass (prepended to the pipeline, so it runs before the
--- simplifier -- binders are still the user's own, with no worker\/wrapper
--- split, no floated @lvl@, no specializations): advise adding an
--- @INLINE@\/@INLINABLE@ pragma to any top-level binding whose type signature
--- consumes (has a fusible argument) or returns (has a fusible result) a
--- 'Fuse'-annotated type but that carries no such pragma. Such a binding must be
--- inlined at its call site for the fusible boundary to fuse.
+-- simplifier. At this point binders are still the user's own, with no
+-- worker\/wrapper split, no floated @lvl@ bindings, no specializations, and
+-- calls to imported functions are still there to be seen): advise adding an
+-- @INLINE@\/@INLINABLE@ pragma to any binding whose type signature consumes
+-- (has a fusible argument) or returns (has a fusible result) a
+-- 'Fuse'-annotated type but that carries no such pragma. Such a binding must
+-- be inlined at its call site for the fusible boundary to fuse. Two kinds of
+-- binding are examined:
+--
+-- 1. This module's own top-level bindings -- the pragma can be added right
+--    here.
+--
+-- 2. Imported ids referred to by this module's Core -- the pragma has to be
+--    added at the definition site, in the defining module. An imported id is
+--    additionally classified by whether it /can/ be inlined at all here: an id
+--    marked @NOINLINE@, or one with no unfolding in its interface (not exposed
+--    because it is too big and lacks a pragma), definitely will not fuse;
+--    otherwise GHC may or may not inline it at this call site.
 --
 -- Decided purely from the signature -- we do not inspect the RHS -- since a
--- user binding always has an (explicit or inferred) type. The note is printed
+-- binding always has an (explicit or inferred) type. The note is printed
 -- unconditionally (not gated on verbosity) and is a no-op when the module
--- references no fusible type. Implicit binders (instance dictionaries, type-rep,
--- data-con workers) are skipped via 'isImplicitId'; recursive bindings (a 'Rec'
--- group) are skipped because 'INLINE' cannot fire on a self-recursive function.
+-- references no fusible type. Implicit ids (class-method selectors, data-con
+-- workers\/wrappers, primops) and record selectors are skipped -- they are not
+-- the user's to annotate, and GHC inlines them anyway. This module's recursive
+-- bindings (a 'Rec' group) are skipped too, because 'INLINE' cannot fire on a
+-- self-recursive function; an imported id is /not/ skipped for recursion, since
+-- a recursive definition can still be given an @INLINE@ wrapper at its own
+-- site.
 adviseInlinePragmas :: ModGuts -> CoreM ModGuts
 adviseInlinePragmas guts = do
     anns <- FMAP_SND getAnnotations deserializeWithData guts
-    when (anyUFM (any (== Fuse)) anns) $
+    when (anyUFM (any (== Fuse)) anns) $ do
         mapM_ (adviseBind anns) (mg_binds guts)
+        mapM_ putMsgS
+            $ DL.sort
+            $ mapMaybe (importedNote anns)
+            $ nonDetEltsUniqSet (bindsVarOccs (mg_binds guts))
     return guts
 
     where
@@ -2529,27 +2591,45 @@ adviseInlinePragmas guts = do
         | isImplicitId b = return ()
         | isAnyInlinePragma (idInlinePragma b) = return ()
         | otherwise =
-            let (argTys, resTy) = sigArgsRes (idType b)
-                -- Dictionary/constraint types are not fusion values; exclude
-                -- them so dictionary bindings (result a class predicate) and
-                -- dictionary arguments do not trigger a spurious advisory.
-                consumed =
-                    DL.nub (concatMap (reachableFusibleTyCons anns)
-                                (filter (not . isDictType) argTys))
-                returned
-                    | isDictType resTy = []
-                    | otherwise = reachableFusibleTyCons anns resTy
-                what =
-                    DL.intercalate " and "
-                        $ ["consumes fusible argument(s)" | not (null consumed)]
-                       ++ ["returns a fusible result" | not (null returned)]
-                names =
-                    DL.nub (map qualifiedTyConName (consumed ++ returned))
+            let found@(consumed, returned) = fusibleSigTyCons anns (idType b)
             in when (not (null consumed) || not (null returned)) $
                    putMsgS $ "fusion-plugin: " ++ binderDisplayName b
-                           ++ ": note: " ++ what
-                           ++ " [" ++ DL.intercalate ", " names ++ "]"
+                           ++ ": note: " ++ fusibleSigDesc found
                            ++ " but has no INLINE/INLINABLE pragma -- add"
                            ++ " INLINE or INLINABLE so it can fuse."
+
+    -- An id defined elsewhere. Local binders (lambda\/let bound) have internal
+    -- names with no module, and this module's own top-level binders are covered
+    -- by 'adviseBind', so both are excluded here.
+    isImported v =
+        case nameModule_maybe (idName v) of
+            Just m -> m /= mg_module guts
+            Nothing -> False
+
+    importedNote anns v
+        | not (isId v) = Nothing
+        | not (isImported v) = Nothing
+        | isImplicitId v || isRecordSelector v = Nothing
+        | isAnyInlinePragma (idInlinePragma v) = Nothing
+        | otherwise =
+            let found@(consumed, returned) = fusibleSigTyCons anns (idType v)
+                why
+                    | isNoInlinePragma (idInlinePragma v) =
+                        "but is marked NOINLINE -- it cannot be inlined here,"
+                            ++ " so this boundary will not fuse."
+                    | not (hasSomeUnfolding (idUnfolding v)) =
+                        "but has no INLINE/INLINABLE pragma and no unfolding"
+                            ++ " in its interface -- it cannot be inlined here,"
+                            ++ " so this boundary will not fuse. Add INLINE or"
+                            ++ " INLINABLE at its definition."
+                    | otherwise =
+                        "but has no INLINE/INLINABLE pragma -- GHC may not"
+                            ++ " inline it here. Add INLINE or INLINABLE at its"
+                            ++ " definition so it can fuse."
+            in if null consumed && null returned
+               then Nothing
+               else Just $ "fusion-plugin: " ++ qualifiedName (idName v)
+                        ++ ": note: imported function " ++ fusibleSigDesc found
+                        ++ " " ++ why
 
 #endif
