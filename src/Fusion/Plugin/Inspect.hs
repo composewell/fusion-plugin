@@ -2669,9 +2669,11 @@ isGeneratedBinder dictSpans b
 -- 2. Imported ids referred to by this module's Core -- the pragma has to be
 --    added at the definition site, in the defining module. An imported id is
 --    additionally classified by whether it /can/ be inlined at all here: an id
---    marked @NOINLINE@ or @OPAQUE@, or one with no unfolding in its interface
---    (not exposed because it is too big and lacks a pragma), definitely will
---    not fuse; otherwise GHC may or may not inline it at this call site.
+--    marked @NOINLINE@ or @OPAQUE@, or one with no unfolding in its interface,
+--    definitely will not fuse; otherwise GHC may or may not inline it at this
+--    call site. The interface has no unfolding if the id is too big and lacks
+--    a pragma. It also has no unfolding if the defining module is compiled
+--    with @-O0@, in which case GHC omits the pragma from the interface too.
 --
 -- Decided purely from the signature -- we do not inspect the RHS -- since a
 -- binding always has an (explicit or inferred) type. The note is printed
@@ -2793,10 +2795,11 @@ adviseInlinePragmas guts = do
                     "but is marked NOINLINE or OPAQUE -- it cannot be"
                         ++ " inlined here, so this boundary will not fuse."
                 | not (hasSomeUnfolding (idUnfolding v)) =
-                    "but has no INLINE/INLINABLE pragma and no unfolding"
-                        ++ " in its interface -- it cannot be inlined here,"
-                        ++ " so this boundary will not fuse. Add INLINE or"
-                        ++ " INLINABLE at its definition."
+                    "but its interface has no INLINE/INLINABLE pragma and no"
+                        ++ " unfolding -- it cannot be inlined here, so this"
+                        ++ " boundary will not fuse. Add INLINE or INLINABLE"
+                        ++ " at its definition. If it already has the pragma,"
+                        ++ " compile its module with optimization (-O)."
                 | otherwise =
                     "but has no INLINE/INLINABLE pragma -- GHC may not"
                         ++ " inline it here. Add INLINE or INLINABLE at its"
