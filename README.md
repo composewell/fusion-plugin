@@ -311,6 +311,20 @@ levels `2`, `3`, `4` can be used for more verbose output.
 errors instead of warnings. This option is useful in CI builds to fail on
 violation.
 
+### Inlining late join points
+
+`-fplugin-opt=Fusion.Plugin:fuse-late`: run the plugin once more, just before
+the SpecConstr pass of GHC, and inline the join points that match on or
+construct a type with a `Fuse` annotation. This option is experimental.
+
+GHC can turn a local loop of a step function into a join point after the
+plugin has run. The exits of the loop then jump to new join points, and the
+stream state is allocated at each exit. Use this option if a step function
+has a local loop and the code allocates once each time the loop returns. See
+example 2 in [design/README.md](design/README.md) for the details and the
+measurements. The option inlines more code, so compare the size of the Core
+and the memory that GHC uses with and without it.
+
 ### Detecting code bloat
 
 To record the core size of every binding that carries a violation-causing

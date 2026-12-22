@@ -43,6 +43,7 @@ extra-doc-files:
     README.md
     design/README.md
     design/join-constr-app.hs
+    design/late-join-point.hs
     design/rec-binder-example.core
     design/rec-binder-example.hs
 

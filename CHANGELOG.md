@@ -31,6 +31,8 @@
     binding to a file.
   * `csv-append`: append to the `core-sizes.csv` files (a header row plus
     the run's rows) instead of truncating them on each compilation.
+  * `fuse-late`: experimental, inline the join points that GHC creates after
+    the plugin has run, just before SpecConstr.
 
 Bug fixes:
 * Fix the `dump-core` CLI option which stopped working on GHC-9.6 and
