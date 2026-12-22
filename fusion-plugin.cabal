@@ -42,6 +42,7 @@ extra-doc-files:
     NOTICE
     README.md
     design/README.md
+    design/drainN-example.hs
     design/join-constr-app.hs
     design/rec-binder-example.core
     design/rec-binder-example.hs
