@@ -124,6 +124,51 @@ expectFailure text (code, output) =
     ["compilation succeeded" | code == ExitSuccess]
         ++ ["missing: " ++ text | not (any (text `isInfixOf`) output)]
 
+data Use = Consumes | Returns | Both
+
+describe :: Use -> [String] -> String
+describe use types = what ++ " [" ++ intercalate ", " types ++ "]"
+
+    where
+
+    what =
+        case use of
+            Consumes -> "consumes fusible argument(s)"
+            Returns -> "returns a fusible result"
+            Both -> "consumes fusible argument(s) and returns a fusible result"
+
+-- | The note for a function defined in the module being compiled.
+note :: String -> Use -> [String] -> String
+note name use types =
+    name ++ ": note: " ++ describe use types
+        ++ " but has no INLINE/INLINABLE pragma -- add INLINE or INLINABLE so"
+        ++ " it can fuse."
+
+data Import = NoPragma | NeverInline | NoUnfolding
+
+-- | The note for an imported function.
+importNote :: Import -> String -> Use -> [String] -> String
+importNote kind name use types =
+    name ++ ": note: imported function " ++ describe use types ++ " " ++ why
+
+    where
+
+    why =
+        case kind of
+            NoPragma ->
+                "but has no INLINE/INLINABLE pragma -- GHC may not inline it"
+                    ++ " here. Add INLINE or INLINABLE at its definition so it"
+                    ++ " can fuse."
+            NeverInline ->
+                "but is marked NOINLINE or OPAQUE -- it cannot be inlined"
+                    ++ " here, so this boundary will not fuse."
+            NoUnfolding ->
+                "but its interface has no INLINE/INLINABLE pragma and no"
+                    ++ " unfolding -- it cannot be inlined here, so this"
+                    ++ " boundary will not fuse. Add INLINE or INLINABLE at"
+                    ++ " its definition. If it already has the pragma, compile"
+                    ++ " its module with optimization (-O)."
+
 -------------------------------------------------------------------------------
 -- Tests
 -------------------------------------------------------------------------------
@@ -153,7 +198,29 @@ since version test@(name, _)
 
 tests :: FilePath -> [Test]
 tests root =
-    [ ( "Fuse and AddFuse eliminate the types"
+    [ ( "INLINE notes: signatures"
+      , expectMessages signatures <$> run "Signatures" []
+      )
+    , ( "INLINE notes: pragmas and generated bindings"
+      , expectMessages pragmas <$> run "Pragmas" []
+      )
+    , ( "INLINE notes: instances and recursion"
+      , expectMessages instances <$> run "Instances" []
+      )
+    , ( "INLINE notes: ModifyFuse"
+      , expectMessages modifiedFuse <$> run "ModifiedFuse" []
+      )
+    , ( "INLINE notes: ignore-fuse"
+      , expectMessages [] <$> run "ModifiedFuse" ["ignore-fuse"]
+      )
+    , ( "INLINE notes: imported functions"
+      , expectMessages imports <$> run "Imports" []
+      )
+    , ( "INLINE notes: imported module compiled with -O0"
+      , expectMessages importsO0
+            <$> compile (root </> "O0") (Plugin []) [] "Imports"
+      )
+    , ( "Fuse and AddFuse eliminate the types"
       , expectMessages [] <$> run "Fused" ["werror"]
       )
     , since 900
@@ -288,6 +355,54 @@ tests root =
     where
 
     run name popts = compile (root </> "O1") (Plugin popts) [] name
+
+    signatures =
+        [ note "consumeM" Consumes ["Types.Step"]
+        , note "consumeIO" Consumes ["Types.Step"]
+        , note "produce" Returns ["Types.Step"]
+        , note "transform" Both ["Types.Step"]
+        , note "nestedMaybe" Consumes ["Types.A"]
+        , note "nestedTuple" Returns ["Types.A"]
+        , note "stateIdentity" Returns ["Types.A"]
+        , note "nestedForall" Consumes ["Types.A"]
+        ]
+
+    pragmas =
+        [ note "none" Consumes ["Types.A"]
+        , note "phased" Consumes ["Types.A"]
+        , note "specialized" Consumes ["Types.A"]
+        , note "notExported" Consumes ["Types.A"]
+        , note "left" Returns ["Types.A"]
+        , note "right" Returns ["Types.A"]
+        ]
+
+    instances =
+        [ note "$cfmap" Both ["Types.Pair"]
+        , note "$cpure" Returns ["Types.Pair"]
+        , note "$c>>=" Both ["Types.Pair"]
+        , note "apW" Both ["Types.Pair"]
+        , note "$csize" Consumes ["Types.Pair"]
+        , note "noSignature" Consumes ["Types.Pair"]
+        ]
+
+    modifiedFuse =
+        [ note "plain" Consumes ["Types.A", "Types.B"]
+        , note "ignoreA" Consumes ["Types.B"]
+        , importNote NoPragma "Types.impShared" Consumes ["Types.A"]
+        , importNote NoPragma "Types.impAB" Consumes ["Types.B"]
+        , importNote NoPragma "Types.impIgnoreA" Consumes ["Types.B"]
+        ]
+
+    imports =
+        [ importNote NoPragma "Types.impNone" Consumes ["Types.A"]
+        , importNote NeverInline "Types.impNoInline" Consumes ["Types.A"]
+        , importNote NeverInline "Types.impOpaque" Consumes ["Types.A"]
+        ]
+
+    importsO0 =
+        [ importNote NoUnfolding ("Types." ++ name) Consumes ["Types.A"]
+        | name <- ["impNone", "impNoInline", "impOpaque", "impInline"]
+        ]
 
     unfused =
         [ "fuseNothing: found forbidden constructions [Types.Sum]"
@@ -508,11 +623,11 @@ main = do
     exe <- getExecutablePath
     let root = takeDirectory exe </> "fixtures"
         -- The other fixtures import this module. It is compiled without the
-        -- plugin.
+        -- plugin because the plugin adds INLINE to some of its functions.
         setup (dir, opt) = do
             res <- compile (root </> dir) NoPlugin [opt] "Types"
             runTest
                 ("Compile Types with " ++ opt, return (expectMessages [] res))
-    ready <- mapM setup [("O1", "-O1")]
+    ready <- mapM setup [("O1", "-O1"), ("O0", "-O0")]
     results <- mapM runTest (tests root)
     unless (and (ready ++ results)) exitFailure
