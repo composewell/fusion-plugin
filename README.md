@@ -392,12 +392,16 @@ decisions, so the code allocates with the plugin as well:
   type signature, and check the allocation with both kinds of signature.
 * Which calls SpecConstr specializes. SpecConstr creates at most
   `-fspec-constr-count` specializations of a function, and a call that it
-  does not specialize passes boxed arguments or an allocated state. Also,
-  SpecConstr can leave a call with a known constructor on a general
-  specialization, even when a specialization for that constructor exists.
-  This happens, for example, when an equation of a step function yields an
-  element from inside a local loop: return `Skip` with the next state
-  instead of looping.
+  does not specialize passes boxed arguments or an allocated state.
+* Join points that GHC creates after the plugin runs. The plugin runs after
+  simplifier phase 0. A later simplifier run can turn a local loop of a step
+  function into a join point, and the exits of the loop then jump to a new
+  join point that holds the code of the consumer loop. SpecConstr sees the
+  constructor of the next state only in a jump to that join point, so it
+  does not specialize the consumer loop, and the code allocates the state
+  each time the loop returns. An `INLINE` pragma on such a join point has no
+  effect, because GHC does not give it an unfolding. If the loop yields
+  every element, return `Skip` with the next state instead of looping.
 * Whether worker/wrapper unboxes the arguments of a function. This depends
   on the strictness of the arguments, not on inlining. Make the arguments
   of local helper functions strict; a bang in one equation does not make
