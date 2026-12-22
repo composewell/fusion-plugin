@@ -183,7 +183,8 @@ import Fusion.Plugin.Inspect
 -- @
 --
 -- With this option the plugin does not force-inline anything, so the generated
--- code is left unchanged (as if the plugin were not enabled). The fusion
+-- code is left unchanged (as if the plugin were not enabled). The notes that
+-- advise adding an @INLINE@ pragma are not printed either. The fusion
 -- violation reports are still produced, which makes this useful for auditing
 -- fusion using standard GHC compilation.
 --
@@ -606,12 +607,16 @@ install args todos
         -- Advise INLINE/INLINABLE on user bindings whose signature consumes or
         -- returns a fusible type. Runs at the very front of the pipeline, before
         -- the simplifier and worker/wrapper, so there are no $w workers or
-        -- floated lvl bindings yet.
-        let adviseInline =
-                CoreDoPluginPass "Advise INLINE on fusible signatures"
-                    adviseInlinePragmas
+        -- floated lvl bindings yet. Skipped with @ignore-fuse@, because the
+        -- 'Fuse' annotations have no effect then.
+        let adviseInline
+                | optionsIgnoreFuse options = []
+                | otherwise =
+                    [ CoreDoPluginPass "Advise INLINE on fusible signatures"
+                        adviseInlinePragmas
+                    ]
         return $
-            (adviseInline :) $
+            (adviseInline ++) $
             insertDumpPasses
                 (optionsVerbosityLevel options /= ReportSilent)
                 (optionsDumpCore options) dumpPassesRef $

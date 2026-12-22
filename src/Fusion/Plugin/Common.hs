@@ -17,6 +17,11 @@ module Fusion.Plugin.Common
     -- * Annotation lookup
     , getAnnotationsByStableName
     , resolveTHNames
+    , FuseChanges(..)
+    , getFuseChanges
+    , resolveFuseChanges
+    , applyFuseChanges
+    , modifyFuse
     , binderAnnKeys
     , binderDisplayName
     , lookupBinderAnn
@@ -313,6 +318,75 @@ resolveTHNames = mapM resolve
                 liftIO $ throwGhcExceptionIO $ ProgramError $
                     "fusion-plugin: cannot resolve the name " ++ show n
                         ++ " of an annotation."
+
+-- | The 'ModifyFuse' annotation of a binding, with the names resolved.
+data FuseChanges
+    = AddTypes [Name]
+    | IgnoreTypes [Name]
+    | OnlyTypes [Name]
+
+-- | Resolve the names of a 'ModifyFuse' annotation.
+resolveFuseChanges :: ModifyFuse -> CoreM FuseChanges
+resolveFuseChanges ann =
+    case ann of
+        AddFuse ns -> AddTypes <$> resolveTHNames ns
+        IgnoreFuse ns -> IgnoreTypes <$> resolveTHNames ns
+        FuseOnly ns -> OnlyTypes <$> resolveTHNames ns
+
+-- | Read the 'ModifyFuse' annotations of the module and resolve their names.
+-- Throw an exception if an annotation, or a name in it, has no effect.
+getFuseChanges :: ModGuts -> CoreM (FUSE_CHANGES_FM)
+getFuseChanges guts =
+    getAnnotationsByStableName "ModifyFuse" deserializeWithData guts
+        >>= Map.traverseWithKey resolve
+
+    where
+
+    resolve bndr ann = do
+        case ann of
+            AddFuse ns -> checked bndr "AddFuse" True ns
+            IgnoreFuse ns -> checked bndr "IgnoreFuse" True ns
+            FuseOnly ns -> checked bndr "FuseOnly" False ns
+        resolveFuseChanges ann
+
+    checked bndr annName nonEmpty names = do
+        check bndr (not (nonEmpty && null names)) $
+            "has an " ++ annName ++ " annotation without any types"
+        let duplicates = DL.nub (names DL.\\ DL.nub names)
+        check bndr (null duplicates) $
+            "lists " ++ showNames duplicates ++ " more than once in its "
+                ++ annName ++ " annotation"
+
+    check bndr ok problem =
+        if ok
+        then return ()
+        else
+            liftIO $ throwGhcExceptionIO $ ProgramError $
+                "fusion-plugin: the binding '" ++ bndr ++ "' " ++ problem
+                    ++ "."
+
+    showNames = DL.intercalate ", " . map show
+
+-- | Apply a 'ModifyFuse' annotation, if there is one, to the 'Fuse'
+-- annotation map.
+modifyFuse :: UNIQ_FM -> Maybe FuseChanges -> UNIQ_FM
+modifyFuse anns changes =
+    case changes of
+        Nothing -> anns
+        Just (AddTypes ns) -> plusUFM anns (fuseMap ns)
+        Just (IgnoreTypes ns) -> delListFromUFM anns ns
+        Just (OnlyTypes ns) -> fuseMap ns
+
+    where
+
+    fuseMap ns = listToUFM (map (\n -> (n, [Fuse])) ns)
+
+-- | Apply the 'ModifyFuse' annotation of the given top level binder, if it has
+-- one, to the module-wide 'Fuse' annotation map. The result is used only
+-- while inlining inside this binding.
+applyFuseChanges :: UNIQ_FM -> FUSE_CHANGES_FM -> CoreBndr -> UNIQ_FM
+applyFuseChanges anns changes b =
+    modifyFuse anns (Map.lookup (getOccString (getName b)) changes)
 
 -------------------------------------------------------------------------------
 -- Core-to-core pass to mark interesting binders to be always inlined

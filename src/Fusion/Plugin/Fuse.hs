@@ -33,28 +33,23 @@ import GHC.Plugins
 import GhcPlugins
 #endif
 
-#if MIN_VERSION_ghc(9,0,0) && !MIN_VERSION_ghc(9,2,0)
-import GHC.Utils.Panic (throwGhcExceptionIO, GhcException(ProgramError))
-#elif !MIN_VERSION_ghc(9,0,0)
-import Panic (throwGhcExceptionIO, GhcException(ProgramError))
-#endif
-
 import Fusion.Plugin.Types
 
 import Fusion.Plugin.Common
-    ( ReportMode(..)
+    ( FuseChanges(..)
+    , ReportMode(..)
     , altsContainsAnn
+    , applyFuseChanges
     , binderDisplayName
     , dbgLevel
     , debug
     , dumpBindCore
     , dumpCore
-    , getAnnotationsByStableName
+    , getFuseChanges
     , getNonRecBinder
     , listPath
     , modulePackageName
     , qualifiedTyConName
-    , resolveTHNames
     , showDetailsCaseMatch
     , showDetailsConstr
     , showInfo
@@ -69,10 +64,6 @@ import Fusion.Plugin.Common
 #define IS_ACTIVE isActiveIn 0
 #endif
 
--- Keyed by 'OccName' string rather than by 'Name'/'Unique'. A top-level Id's
--- Unique -- and even its 'NameSort' -- is not guaranteed to survive the
--- Core-to-core passes while OccName stays the same.
-#define FUSE_CHANGES_FM Map.Map String FuseChanges
 
 #if MIN_VERSION_ghc(8,6,0)
 
@@ -422,61 +413,6 @@ constructingBinders anns bind = goLet [] bind
     goLet parents bndr@(NonRec _ expr1) = go (bndr : parents) expr1
     goLet parents (Rec bs) =
         bs >>= (\(b, expr1) -> goLet parents $ NonRec b expr1)
-
--- | The 'ModifyFuse' annotation of a binding, with the names resolved.
-data FuseChanges
-    = AddTypes [Name]
-    | IgnoreTypes [Name]
-    | OnlyTypes [Name]
-
--- | Read the 'ModifyFuse' annotations of the module and resolve their names.
--- Throw an exception if an annotation, or a name in it, has no effect.
-getFuseChanges :: ModGuts -> CoreM (FUSE_CHANGES_FM)
-getFuseChanges guts =
-    getAnnotationsByStableName "ModifyFuse" deserializeWithData guts
-        >>= Map.traverseWithKey resolve
-
-    where
-
-    resolve bndr ann =
-        case ann of
-            AddFuse ns -> AddTypes <$> checked bndr "AddFuse" True ns
-            IgnoreFuse ns -> IgnoreTypes <$> checked bndr "IgnoreFuse" True ns
-            FuseOnly ns -> OnlyTypes <$> checked bndr "FuseOnly" False ns
-
-    checked bndr annName nonEmpty names = do
-        check bndr (not (nonEmpty && null names)) $
-            "has an " ++ annName ++ " annotation without any types"
-        let duplicates = DL.nub (names DL.\\ DL.nub names)
-        check bndr (null duplicates) $
-            "lists " ++ showNames duplicates ++ " more than once in its "
-                ++ annName ++ " annotation"
-        resolveTHNames names
-
-    check bndr ok problem =
-        if ok
-        then return ()
-        else
-            liftIO $ throwGhcExceptionIO $ ProgramError $
-                "fusion-plugin: the binding '" ++ bndr ++ "' " ++ problem
-                    ++ "."
-
-    showNames = DL.intercalate ", " . map show
-
--- | Apply the 'ModifyFuse' annotation of the given top level binder, if it has
--- one, to the module-wide 'Fuse' annotation map. The result is used only
--- while inlining inside this binding.
-applyFuseChanges :: UNIQ_FM -> FUSE_CHANGES_FM -> CoreBndr -> UNIQ_FM
-applyFuseChanges anns changes b =
-    case Map.lookup (getOccString (getName b)) changes of
-        Nothing -> anns
-        Just (AddTypes ns) -> plusUFM anns (fuseMap ns)
-        Just (IgnoreTypes ns) -> delListFromUFM anns ns
-        Just (OnlyTypes ns) -> fuseMap ns
-
-    where
-
-    fuseMap ns = listToUFM (map (\n -> (n, [Fuse])) ns)
 
 markInline :: Int -> ReportMode -> Bool -> ModGuts -> CoreM ModGuts
 markInline pass reportMode transform guts = do
