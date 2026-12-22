@@ -2436,16 +2436,31 @@ fusionReport mesg reportMode runInspect opts guts = do
 -------------------------------------------------------------------------------
 
 -- | Split a binding's type into its argument types and the final result type,
--- peeling leading @forall@s first. Dictionary (constraint) arguments are left
--- in the argument list; a dictionary type never reaches a fusible type, so it
--- is harmless there.
+-- dropping the @forall@s, including the ones nested after an argument. For
+-- example, the type of an instance method such as @$cfmap@ is
+--
+-- @forall m. Monad m => forall a b. (a -> b) -> Stream m a -> Stream m b@
+--
+-- and its arguments include the ones after the inner @forall@.
+--
+-- Dictionary (constraint) arguments are left in the argument list, the callers
+-- exclude them.
 sigArgsRes :: Type -> ([Type], Type)
 sigArgsRes ty =
+    case splitArgs (dropForAlls ty) of
+        ([], res) -> ([], res)
+        (args, res) ->
+            let (args1, res1) = sigArgsRes res
+            in (args ++ args1, res1)
+
+    where
+
 #if MIN_VERSION_ghc(9,0,0)
-    let (args, res) = splitFunTys (dropForAlls ty)
-    in (map scaledThing args, res)
+    splitArgs t =
+        let (args, res) = splitFunTys t
+        in (map scaledThing args, res)
 #else
-    splitFunTys (dropForAlls ty)
+    splitArgs = splitFunTys
 #endif
 
 -- | A data constructor's value field types as plain 'Type's, dropping the
