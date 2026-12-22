@@ -2470,22 +2470,92 @@ isDictType t =
         Just tc -> isClassTyCon tc
         Nothing -> False
 
--- | The 'Fuse'-annotated 'TyCon's reachable from a type: those appearing in it
--- syntactically, or -- for a non-annotated algebraic 'TyCon' it mentions --
--- inside the field types of that 'TyCon's data constructors, transitively.
+-- | Whether a type is an /effect/, i.e. an action that has to be run to obtain
+-- its result. A type is an effect if it is a newtype, not necessarily a direct
+-- one, over a value or a function whose result is one of the following:
 --
--- This is the signature-level realization of "fusible": a type is fusible if it
--- is directly 'Fuse'-annotated, boxes a fusible type, or boxes a function that
--- consumes\/returns a fusible type. The latter two fall out of the same walk:
--- 'tyConsOfType' already descends a data constructor's field types, including
--- function-typed fields, so unfolding a wrapper 'TyCon' one level and recursing
--- surfaces a fusible type hidden in its definition (e.g. a @Step@ inside an
--- @Unfold@'s stepper). The visited set bounds the walk on recursive types.
--- Class 'TyCon's are not unfolded -- a dictionary does not carry a fusible
--- value.
+-- * a state token @State#@, or an unboxed tuple that contains one: 'IO', @ST@,
+--   @STM@, and @ReaderT r IO a@.
+--
+-- * an application of a type variable: @StateT s m a@, whose representation
+--   @s -> m (a, s)@ returns a value in the monad @m@.
+--
+-- @StateT s Identity a@ is not an effect because its representation returns a
+-- plain tuple.
+isEffectType :: Type -> Bool
+isEffectType = go emptyUniqSet . splitTyConApp_maybe
+
+    where
+
+    go seen (Just (tc, args))
+        | isNewTyCon tc
+        , not (tc `elementOfUniqSet` seen)
+        -- newTyConInstRhs requires a saturated newtype
+        , length args == tyConArity tc =
+            goRep (addOneToUniqSet seen tc) (newTyConInstRhs tc args)
+    go _ _ = False
+
+    goRep seen ty =
+        let (_, res) = sigArgsRes ty
+        in case splitTyConApp_maybe res of
+            Nothing -> isJust (splitAppTy_maybe res)
+            app@(Just (tc, args)) ->
+                isStateToken tc
+                    || (isUnboxedTupleTyCon tc
+                            && any (maybe False isStateToken
+                                        . tyConAppTyCon_maybe) args)
+                    || go seen app
+
+    isStateToken tc = getOccString tc == "State#"
+
+-- | The 'TyCon's that a type in a signature mentions, excluding those that are
+-- only the result of an effect.
+--
+-- In @Int -> IO (Stream Identity Int)@ the function returns an action, and the
+-- caller has to run the action to get the stream. Inlining the function does
+-- not fuse the stream, so @Stream@ is not included. @Stream@ is not included
+-- for @m (Stream Identity Int)@, where @m@ is a type variable, for the same
+-- reason. The type constructor of the effect itself is included, but its type
+-- arguments are not.
+--
+-- Class 'TyCon's are not included because a dictionary does not carry a
+-- fusible value.
+signatureTyCons :: Type -> [TyCon]
+signatureTyCons ty =
+    case sigArgsRes ty of
+        ([], res) -> goTyConApp res
+        (args, res) -> concatMap signatureTyCons args ++ signatureTyCons res
+
+    where
+
+    goTyConApp t =
+        case splitTyConApp_maybe t of
+            Nothing -> []
+            Just (tc, args)
+                | isClassTyCon tc -> []
+                | isEffectType t -> [tc]
+                | otherwise -> tc : concatMap signatureTyCons args
+
+-- | The 'Fuse'-annotated 'TyCon's reachable from a type: those that the type
+-- mentions (see 'signatureTyCons'), and those that appear in the field types
+-- of the data constructors of a non-annotated 'TyCon', transitively.
+--
+-- A type is therefore fusible if it is directly 'Fuse'-annotated, if it boxes
+-- a fusible type (@Maybe (Stream m a)@), or if it boxes a function that
+-- consumes or returns a fusible type.
+--
+-- The effect rule of 'signatureTyCons' applies only to the signature, not to
+-- the field types. For example, @Stream m a@ may not be annotated itself, but
+-- have a stepper field of type @s -> m (Step s a)@ where @Step@ is annotated.
+-- A function on such a stream has to be inlined to fuse the @Step@, even
+-- though the stepper returns the @Step@ in the monad @m@.
+--
+-- The visited set is shared by the entire walk, so each 'TyCon' is unfolded
+-- only once. With a separate set for each path, the walk takes exponential
+-- time on mutually recursive types. Skipping a visited 'TyCon' does not miss
+-- its type arguments, because 'signatureTyCons' has already collected them.
 reachableFusibleTyCons :: UNIQ_FM -> Type -> [TyCon]
-reachableFusibleTyCons anns ty =
-    go (nonDetEltsUniqSet (tyConsOfType ty)) emptyUniqSet []
+reachableFusibleTyCons anns ty = go (signatureTyCons ty) emptyUniqSet []
 
     where
 
@@ -2549,9 +2619,9 @@ bindsVarOccs = unionManyUniqSets . map go
 -- calls to imported functions are still there to be seen): advise adding an
 -- @INLINE@\/@INLINABLE@ pragma to any binding whose type signature consumes
 -- (has a fusible argument) or returns (has a fusible result) a
--- 'Fuse'-annotated type but that carries no such pragma. Such a binding must
--- be inlined at its call site for the fusible boundary to fuse. Two kinds of
--- binding are examined:
+-- 'Fuse'-annotated type but that does not carry INLINE pragma. Such a binding
+-- must be inlined at its call site for the fusible boundary to fuse. Two kinds
+-- of binding are examined:
 --
 -- 1. This module's own top-level bindings -- the pragma can be added right
 --    here.
@@ -2565,14 +2635,14 @@ bindsVarOccs = unionManyUniqSets . map go
 --
 -- Decided purely from the signature -- we do not inspect the RHS -- since a
 -- binding always has an (explicit or inferred) type. The note is printed
--- unconditionally (not gated on verbosity) and is a no-op when the module
--- references no fusible type. Implicit ids (class-method selectors, data-con
+-- unconditionally (not gated on verbosity) and is a no-op when the module does
+-- not reference a fusible type. Implicit ids (class-method selectors, data-con
 -- workers\/wrappers, primops) and record selectors are skipped -- they are not
--- the user's to annotate, and GHC inlines them anyway. This module's recursive
--- bindings (a 'Rec' group) are skipped too, because 'INLINE' cannot fire on a
--- self-recursive function; an imported id is /not/ skipped for recursion, since
--- a recursive definition can still be given an @INLINE@ wrapper at its own
--- site.
+-- to be annotated by the user, and GHC inlines them anyway. This module's
+-- recursive bindings (a 'Rec' group) are skipped too, because 'INLINE' cannot
+-- fire on a self-recursive function; an imported id is /not/ skipped for
+-- recursion, since a recursive definition can still be given an @INLINE@
+-- wrapper at its own site.
 adviseInlinePragmas :: ModGuts -> CoreM ModGuts
 adviseInlinePragmas guts = do
     anns <- FMAP_SND getAnnotations deserializeWithData guts
@@ -2599,8 +2669,8 @@ adviseInlinePragmas guts = do
                            ++ " INLINE or INLINABLE so it can fuse."
 
     -- An id defined elsewhere. Local binders (lambda\/let bound) have internal
-    -- names with no module, and this module's own top-level binders are covered
-    -- by 'adviseBind', so both are excluded here.
+    -- names with no module, and this module's own top-level binders are
+    -- covered by 'adviseBind', so both are excluded here.
     isImported v =
         case nameModule_maybe (idName v) of
             Just m -> m /= mg_module guts
