@@ -47,6 +47,9 @@ extra-doc-files:
     design/rec-binder-example.core
     design/rec-binder-example.hs
 
+extra-source-files:
+    test/fixtures/*.hs
+
 source-repository head
     type: git
     location: https://github.com/composewell/fusion-plugin
@@ -95,4 +98,20 @@ library
     ghc-options:
       -Wno-missing-kind-signatures
 
+  default-language:    Haskell2010
+
+test-suite plugin-output
+  type:                exitcode-stdio-1.0
+  main-is:             Main.hs
+  other-modules:       CompilerArgs
+  hs-source-dirs:      test
+  build-depends:       base
+                     , directory
+                     , filepath
+                     , process          >= 1.6 && < 1.7
+                     , template-haskell
+                     -- For compiling the fixtures
+                     , fusion-plugin
+                     , fusion-plugin-types
+  ghc-options:         -Wall -rtsopts "-with-rtsopts=-M256M"
   default-language:    Haskell2010
