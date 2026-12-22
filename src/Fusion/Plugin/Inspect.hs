@@ -56,6 +56,12 @@ import CoreStats (exprStats, CoreStats(cs_tm))
 import GHC.Types.Tickish (CoreTickish, GenTickish(SourceNote))
 #endif
 
+#if MIN_VERSION_ghc(9,0,0)
+import GHC.Core.Class (classAllSelIds)
+#else
+import Class (classAllSelIds)
+#endif
+
 -- Linear-types multiplicity on function args and data-con fields (GHC 9.0+)
 #if MIN_VERSION_ghc(9,0,0)
 import GHC.Core.Multiplicity (scaledThing)
@@ -2667,6 +2673,80 @@ isGeneratedBinder dictSpans b
 
     name = idName b
 
+-- | The value arguments of the dictionary constructor in the definition of an
+-- instance dictionary. These are the superclass dictionaries followed by the
+-- methods. The dictionary of a class with a single method may be the method
+-- itself.
+dictFields :: CoreExpr -> [CoreExpr]
+dictFields (Lam _ e) = dictFields e
+dictFields (Let _ e) = dictFields e
+dictFields (Cast e _) = dictFields e
+dictFields (Tick _ e) = dictFields e
+dictFields e =
+    case collectArgs e of
+        (Var con, args) | isJust (isDataConWorkId_maybe con) ->
+            filter isValArg args
+        _ -> [e]
+
+-- | The binders of a top-level binding that are not recursive, i.e. their
+-- definitions do not refer to themselves directly or via other binders.
+--
+-- A member of a 'Rec' group is not necessarily recursive. For example, if
+-- @(\<*>) = apW@ in an 'Applicative' instance, and @apW@ uses the 'Monad'
+-- instance of the same type, then @apW@ and the two instance dictionaries are
+-- in one group because the dictionaries refer to @apW@. However, @apW@ is not
+-- recursive if it uses only @>>=@ and @return@, and GHC can inline it.
+--
+-- Therefore, a reference to a dictionary is not followed to all the methods in
+-- it, but only to the methods and superclasses that are selected in the same
+-- definition. A dictionary that is passed to an overloaded function is not
+-- followed.
+nonRecursiveBinders :: CoreBind -> [CoreBndr]
+nonRecursiveBinders (NonRec b _) = [b]
+nonRecursiveBinders (Rec bs) = filter (not . isRecursive) (map fst bs)
+
+    where
+
+    group = mkVarEnv bs
+
+    -- The fields of a dictionary in the group, if it is of the given class.
+    fieldsOf cls d = do
+        rhs <- lookupVarEnv group d
+        dictCls <- tyConAppTyCon_maybe (snd (sigArgsRes (idType d)))
+                        >>= tyConClass_maybe
+        if dictCls == cls then Just (dictFields rhs) else Nothing
+
+    -- Add the variables used in the selected dictionary fields. A field can
+    -- be a superclass dictionary, so repeat until nothing is added.
+    resolve occs =
+        let vars = nonDetEltsUniqSet occs
+            selected =
+                [ exprVarOccs field
+                | sel <- vars
+                , Just cls <- [isClassOpId_maybe sel]
+                , Just i <- [DL.elemIndex sel (classAllSelIds cls)]
+                , Just fields <- map (fieldsOf cls) (filter isDFunId vars)
+                , field <- take 1 (drop i fields)
+                ]
+            occs1 = unionManyUniqSets (occs : selected)
+        in if sizeUniqSet occs1 == sizeUniqSet occs
+           then occs
+           else resolve occs1
+
+    references =
+        mapVarEnv
+            (filter (\v -> v `elemVarEnv` group && not (isDFunId v))
+                . nonDetEltsUniqSet . resolve . exprVarOccs)
+            group
+
+    isRecursive b = b `elemVarSet` reachable [b] emptyVarSet
+
+    reachable [] seen = seen
+    reachable (v : vs) seen =
+        let refs = concat (lookupVarEnv references v)
+            new = filter (not . (`elemVarSet` seen)) refs
+        in reachable (new ++ vs) (extendVarSetList seen new)
+
 -- | Early Core pass (prepended to the pipeline, so it runs before the
 -- simplifier. At this point there is no worker\/wrapper split, there are no
 -- floated @lvl@ bindings, and calls to imported functions are still there to
@@ -2694,10 +2774,13 @@ isGeneratedBinder dictSpans b
 -- not reference a fusible type. Implicit ids (class-method selectors, data-con
 -- workers\/wrappers, primops) and record selectors are skipped -- they are not
 -- to be annotated by the user, and GHC inlines them anyway. This module's
--- recursive bindings (a 'Rec' group) are skipped too, because 'INLINE' cannot
--- fire on a self-recursive function; an imported id is /not/ skipped for
--- recursion, since a recursive definition can still be given an @INLINE@
--- wrapper at its own site.
+-- recursive bindings (see 'nonRecursiveBinders') are skipped too, because
+-- 'INLINE' cannot fire on a self-recursive function; an imported id is /not/
+-- skipped for recursion, since a recursive definition can still be given an
+-- @INLINE@ wrapper at its own site.
+--
+-- A recursive function without a type signature is not skipped. GHC desugars
+-- it to a non-recursive binding with a local loop, so 'INLINE' works on it.
 --
 -- This module's bindings marked @NOINLINE@ or @OPAQUE@ are skipped as well,
 -- because the pragma is a deliberate choice of the user. A phased pragma such
@@ -2721,7 +2804,8 @@ adviseInlinePragmas guts = do
             isRestricted (b, _) =
                 Map.member (getOccString (getName b)) fuseChanges
 
-        mapM_ (adviseBind restrict) (mg_binds guts)
+        mapM_ (adviseBinder restrict)
+            $ concatMap nonRecursiveBinders (mg_binds guts)
 
         -- Each scope is the set of variables used in some bindings, along with
         -- the 'Fuse' annotations in effect in those bindings. All bindings
@@ -2767,8 +2851,7 @@ adviseInlinePragmas guts = do
     -- 'isNoInlinePragma' is False for OPAQUE and True for a phased NOINLINE.
     isNeverInlined = isNeverActive . idInlineActivation
 
-    adviseBind _ (Rec _) = return ()
-    adviseBind restrict (NonRec b _)
+    adviseBinder restrict b
         | isImplicitId b || isRecordSelector b = return ()
         | isAnyInlinePragma (idInlinePragma b) = return ()
         | isNeverInlined b = return ()
@@ -2784,7 +2867,7 @@ adviseInlinePragmas guts = do
 
     -- An id defined elsewhere. Local binders (lambda\/let bound) have internal
     -- names with no module, and this module's own top-level binders are
-    -- covered by 'adviseBind', so both are excluded here.
+    -- covered by 'adviseBinder', so both are excluded here.
     isImported v =
         case nameModule_maybe (idName v) of
             Just m -> m /= mg_module guts
