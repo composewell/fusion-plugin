@@ -5,7 +5,9 @@
 
 module Fusion.Plugin.Fuse
     ( fusionMarkInline
+    , fusionMarkInlineLate
     , fusionSimplify
+    , fusionSimplifyLate
     )
 where
 
@@ -15,10 +17,18 @@ where
 import Control.Monad (when)
 import Data.Either (partitionEithers)
 import Data.Maybe (isJust)
-import Data.Generics.Schemes (everywhere)
+import Data.Generics.Schemes (everywhere, listify)
 import Data.Generics.Aliases (mkT)
 import qualified Data.List as DL
 import qualified Data.Map.Strict as Map
+
+#if MIN_VERSION_ghc(9,2,0)
+import GHC.Core.Unfold.Make (mkCoreUnfolding)
+#elif MIN_VERSION_ghc(9,0,0)
+import GHC.Core.Unfold (mkCoreUnfolding)
+#else
+import CoreUnfold (mkCoreUnfolding)
+#endif
 
 #if MIN_VERSION_ghc(9,6,0)
 import GHC.Core.Lint.Interactive (interactiveInScope)
@@ -112,8 +122,26 @@ setInlineOnBndrs dflags bndrs = everywhere $ mkT go
   where
     go :: CoreBind -> CoreBind
     go (NonRec b expr) | any (b ==) bndrs =
-        NonRec (setAlwaysInlineOnBndr dflags b) expr
+        NonRec (setAlwaysInlineOnBndr dflags (addJoinUnfolding b expr)) expr
     go x = x
+
+-- | GHC does not give an unfolding to an exit join point, that is, to a join
+-- point that is called from inside a recursive join point (see the note
+-- [Do not inline exit join points] in GHC.Core.Opt.Exitify). An INLINE pragma
+-- has no effect without an unfolding, so make one from the definition. The
+-- simplifier keeps it because its source is stable.
+addJoinUnfolding :: CoreBndr -> CoreExpr -> CoreBndr
+addJoinUnfolding b expr
+    | isJoinId b, NoUnfolding <- unfoldingInfo (idInfo b) =
+        setIdUnfolding b
+            (mkCoreUnfolding
+#if MIN_VERSION_ghc(9,6,0)
+                StableSystemSrc False expr Nothing
+#else
+                InlineStable False expr
+#endif
+                (UnfWhen (idArity b) True True))
+    | otherwise = b
 
 
 hasInlineBinder :: CoreBndr -> Bool
@@ -417,6 +445,44 @@ constructingBinders anns bind = goLet [] bind
     goLet parents (Rec bs) =
         bs >>= (\(b, expr1) -> goLet parents $ NonRec b expr1)
 
+-- | Join points that apply a constructor of a fusible type to its fields, for
+-- example an exit of a loop that passes the next state to the consumer loop:
+--
+-- @
+-- join { exit acc x = jump go acc (GroupingInitWith st x) }
+-- @
+--
+-- When such a join point is inlined at the exits, SpecConstr sees the values
+-- of the fields, for example that @x@ is a boxed integer, and can unbox them.
+-- 'constructingBinders' does not report applied constructors, see item 4 of
+-- NOTE [Force-inlining vs inspection divergences].
+joinsApplyingFusible :: UNIQ_FM -> CoreBind -> [CoreBndr]
+joinsApplyingFusible anns bind =
+    [ b
+    | NonRec b expr <- listify isJoin bind
+    , not (null (listify isFusibleCon (joinBody expr)))
+    ]
+
+    where
+
+    isJoin :: CoreBind -> Bool
+    isJoin (NonRec b _) =
+        isJoinId b && not (hasInlineBinder b) && not (hasNoInlineBinder b)
+    isJoin (Rec _) = False
+
+    -- A constructor in a nested binding belongs to that binding.
+    joinBody :: CoreExpr -> CoreExpr
+    joinBody (Lam _ e) = joinBody e
+    joinBody (Let _ e) = joinBody e
+    joinBody e = e
+
+    -- listify also finds type variables, isDataConId_maybe panics on them.
+    isFusibleCon :: Var -> Bool
+    isFusibleCon v
+        | isId v, Just dcon <- isDataConId_maybe v =
+            isJust (lookupUFM anns (getName (dataConTyCon dcon)))
+        | otherwise = False
+
 -- | If the given top level binder carries a 'FuseTypes' annotation, return the
 -- module-wide 'Fuse' annotation map augmented with an entry for each of the
 -- named types, so that they are treated exactly like 'Fuse'-annotated types
@@ -444,8 +510,10 @@ removeFuse anns noFuseAnns b =
         Nothing -> anns
         Just NoFuse -> emptyUFM
 
-markInline :: Int -> ReportMode -> Bool -> ModGuts -> CoreM ModGuts
-markInline pass reportMode transform guts = do
+-- | When the second argument is 'True', only join points are marked, including
+-- those reported by 'joinsApplyingFusible'.
+markInline :: Int -> Bool -> ReportMode -> Bool -> ModGuts -> CoreM ModGuts
+markInline pass late reportMode transform guts = do
     putMsgS $ "fusion-plugin: Checking bindings to inline..."
     dflags <- getDynFlags
     anns <- FMAP_SND getAnnotations deserializeWithData guts
@@ -539,7 +607,11 @@ markInline pass reportMode transform guts = do
                     uniqConstr constrs showDetailsConstr
 
         let bind' = do
-                let allBinders = uniqPat ++ uniqConstr
+                let allBinders
+                        | late =
+                            filter isJoinId (uniqPat ++ uniqConstr)
+                                ++ joinsApplyingFusible anns bind
+                        | otherwise = uniqPat ++ uniqConstr
                 if transform && (not $ null allBinders)
                 then setInlineOnBndrs dflags allBinders bind
                 else bind
@@ -563,26 +635,47 @@ markInline pass reportMode transform guts = do
 -- | Core pass to mark functions scrutinizing constructors marked with Fuse
 fusionMarkInline :: Int -> ReportMode -> Bool -> CoreToDo
 fusionMarkInline pass opt transform =
-    CoreDoPluginPass "Mark for inlining" (markInline pass opt transform)
+    CoreDoPluginPass "Mark for inlining" (markInline pass False opt transform)
+
+-- | Like 'fusionMarkInline' but marks only join points, for use after
+-- worker/wrapper.
+fusionMarkInlineLate :: Int -> ReportMode -> Bool -> CoreToDo
+fusionMarkInlineLate pass opt transform =
+    CoreDoPluginPass "Mark join points for inlining"
+        (markInline pass True opt transform)
 
 -------------------------------------------------------------------------------
 -- Simplification pass after marking inline
 -------------------------------------------------------------------------------
 
 #if MIN_VERSION_ghc(9,6,0)
-fusionSimplify :: RuleBase -> HscEnv -> DynFlags -> CoreToDo
-fusionSimplify hpt_rules hsc_env dflags =
-    let mode = initSimplMode dflags InitialPhase "Fusion Plugin Inlining"
+fusionSimplify, fusionSimplifyLate
+    :: RuleBase -> HscEnv -> DynFlags -> CoreToDo
+fusionSimplify = simplifyInPhase InitialPhase
+fusionSimplifyLate = simplifyInPhase FinalPhase
+
+simplifyInPhase
+    :: CompilerPhase -> RuleBase -> HscEnv -> DynFlags -> CoreToDo
+simplifyInPhase phase hpt_rules hsc_env dflags =
+    let mode = initSimplMode dflags phase "Fusion Plugin Inlining"
         extra_vars = interactiveInScope (hsc_IC hsc_env)
      in CoreDoSimplify
             (initSimplifyOpts
                 dflags extra_vars (maxSimplIterations dflags) mode hpt_rules)
 #else
-fusionSimplify :: HscEnv -> DynFlags -> CoreToDo
-fusionSimplify _hsc_env dflags =
+fusionSimplify, fusionSimplifyLate :: HscEnv -> DynFlags -> CoreToDo
+fusionSimplify = simplifyInPhase InitialPhase
+#if MIN_VERSION_ghc(9,0,0)
+fusionSimplifyLate = simplifyInPhase FinalPhase
+#else
+fusionSimplifyLate = simplifyInPhase (Phase 0)
+#endif
+
+simplifyInPhase :: CompilerPhase -> HscEnv -> DynFlags -> CoreToDo
+simplifyInPhase phase _hsc_env dflags =
     let mode =
             SimplMode
-            { sm_phase = InitialPhase
+            { sm_phase = phase
             , sm_names = ["Fusion Plugin Inlining"]
             , sm_dflags = dflags
             , sm_rules = gopt Opt_EnableRewriteRules dflags

@@ -100,7 +100,9 @@ import Fusion.Plugin.Common
     )
 import Fusion.Plugin.Fuse
     ( fusionMarkInline
+    , fusionMarkInlineLate
     , fusionSimplify
+    , fusionSimplifyLate
     )
 import Fusion.Plugin.Inspect
     ( fusionReport
@@ -182,6 +184,18 @@ import Fusion.Plugin.Inspect
 -- violation reports are still produced, which makes this useful for auditing
 -- fusion using standard GHC compilation.
 --
+-- To inline the join points that GHC creates after the plugin has run, pass
+-- the @fuse-late@ option:
+--
+-- @
+-- ghc-options: -fplugin-opt=Fusion.Plugin:fuse-late
+-- @
+--
+-- With this option the plugin runs once more just before the SpecConstr pass
+-- of GHC. In that run it inlines only join points that match on or construct
+-- 'Fusion.Plugin.Types.Fuse' annotated types. This option is experimental. It
+-- can increase the size of the generated code.
+--
 -- To dump the core after each core to core transformation, pass the
 -- following to your ghc-options:
 --
@@ -242,6 +256,9 @@ import Fusion.Plugin.Inspect
 -- is annotated with 'Fuse'. It then sets AlwaysInlinePragma on those
 -- bindings. This is followed by two runs of a gentle simplify pass that does
 -- both inlining and case-of-case. This is followed by the rest of CoreToDos.
+--
+-- With the @fuse-late@ option, the plugin also marks join points and runs the
+-- simplifier once just before SpecConstr, see design/README.md.
 
 -- TODO:
 --
@@ -276,6 +293,7 @@ defaultOptions = Options
     , optionsInspectUnboxed = False
     , optionsInspectBoundaries = False
     , optionsFuseIgnore = False
+    , optionsFuseLate = False
     }
 
 setDumpCore :: Monad m => Bool -> StateT ([CommandLineOption], Options) m ()
@@ -333,6 +351,12 @@ setFuseIgnore val = do
     (args, opts) <- get
     put (args, opts { optionsFuseIgnore = val })
 
+setFuseLate
+    :: Monad m => Bool -> StateT ([CommandLineOption], Options) m ()
+setFuseLate val = do
+    (args, opts) <- get
+    put (args, opts { optionsFuseLate = val })
+
 setVerbosityLevel :: Monad m
     => ReportMode -> StateT ([CommandLineOption], Options) m ()
 setVerbosityLevel val = do
@@ -368,6 +392,7 @@ parseOptions args =
             "inspect-unboxed" -> setInspectUnboxed True
             "inspect-boundaries" -> setInspectBoundaries True
             "fuse-ignore" -> setFuseIgnore True
+            "fuse-late" -> setFuseLate True
             "verbose=1" -> setVerbosityLevel ReportWarn
             "verbose=2" -> setVerbosityLevel ReportVerbose
             "verbose=3" -> setVerbosityLevel ReportVerbose1
@@ -513,6 +538,18 @@ insertAfterSimplPhase0 origTodos ourTodos report =
         = todo : ourTodos ++ go True todos
     go found (todo:todos) = todo : go found todos
 
+-- | Inserts the given list of 'CoreToDo' just before SpecConstr. Does nothing
+-- when SpecConstr is not enabled.
+insertBeforeSpecConstr :: [CoreToDo] -> [CoreToDo] -> [CoreToDo]
+insertBeforeSpecConstr ourTodos = concatMap go
+
+    where
+
+    go (CoreDoPasses todos) =
+        [CoreDoPasses (insertBeforeSpecConstr ourTodos todos)]
+    go CoreDoSpecConstr = ourTodos ++ [CoreDoSpecConstr]
+    go todo = [todo]
+
 isFusionPluginMarker :: CoreToDo -> Bool
 isFusionPluginMarker (CoreDoPluginPass "installed" _) = True
 isFusionPluginMarker _ = False
@@ -537,6 +574,7 @@ install args todos
         home_pkg_rules <- liftIO $  concatHpt (md_rules . hm_details) hpt
         let hpt_rule_base = mkRuleBase home_pkg_rules
             simplify = fusionSimplify hpt_rule_base hscEnv dflags
+            simplifyLate = fusionSimplifyLate hpt_rule_base hscEnv dflags
 #elif MIN_VERSION_ghc(9,6,0)
         m <- getModule
         let
@@ -553,8 +591,10 @@ install args todos
             -- XXX GHC should export getHomeRuleBase
             -- hpt_rule_base <- getHomeRuleBase
             simplify = fusionSimplify hpt_rule_base hscEnv dflags
+            simplifyLate = fusionSimplifyLate hpt_rule_base hscEnv dflags
 #else
         let simplify = fusionSimplify hscEnv dflags
+            simplifyLate = fusionSimplifyLate hscEnv dflags
 #endif
 
         -- We run our plugin once the simplifier finishes phase 0,
@@ -587,10 +627,21 @@ install args todos
                       in CoreDoPluginPass mesg
                             (fusionReport mesg ReportSilent False options)
                     ]
+        -- With @fuse-late@, mark and simplify once more, just before
+        -- SpecConstr. The passes above do not see the join points that the
+        -- simplifier creates after them, when it turns a local loop into a
+        -- join point.
+        let latePasses
+                | optionsFuseLate options && not (optionsFuseIgnore options) =
+                    [ fusionMarkInlineLate 4 ReportSilent True
+                    , simplifyLate
+                    ]
+                | otherwise = []
         return $
             insertDumpPasses
                 (optionsVerbosityLevel options /= ReportSilent)
                 (optionsDumpCore options) dumpPassesRef $
+            insertBeforeSpecConstr latePasses $
             insertAfterSimplPhase0
                 todos
                 (fusionPluginMarker : markPasses)

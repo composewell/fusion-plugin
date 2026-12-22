@@ -187,6 +187,7 @@ data Options = Options
     , optionsInspectUnboxed :: Bool
     , optionsInspectBoundaries :: Bool
     , optionsFuseIgnore :: Bool
+    , optionsFuseLate :: Bool
     } deriving Show
 
 -- Checks whether a case alternative contains a type for which the given
