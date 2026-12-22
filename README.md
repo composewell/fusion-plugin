@@ -371,6 +371,47 @@ to dump cores of all annotated bindings, and the `dump-core-if-violated`
 can be used to dump cores of violations in a changed build which can be
 diffed against the baseline cores.
 
+## Problems that the plugin does not fix
+
+The plugin makes GHC inline the local bindings that do a `case` on, or
+construct, a type with a `Fuse` annotation. So it fixes the fusion failures
+that happen because GHC does not inline such a binding. However, some
+failures happen because of a decision that another GHC pass makes, or that
+the type of the code determines. The plugin does not change these
+decisions, so the code allocates with the plugin as well:
+
+* Whether a local function is a join point. GHC cannot make a function a
+  join point when its own type variables appear in its result type, so the
+  type of a local loop decides it. The type can depend on `MonoLocalBinds`,
+  which `GADTs` and `TypeFamilies` enable: without a signature, a local
+  binding is then not generalized. When a loop in a step function is a join
+  point, the step function can return through one shared join point, and
+  the next state reaches the consumer loop as a variable, so SpecConstr does
+  not specialize the consumer loop for its constructor. The plugin runs on
+  Core, after type checking, and cannot change the type. Give local loops a
+  type signature, and check the allocation with both kinds of signature.
+* Which calls SpecConstr specializes. SpecConstr creates at most
+  `-fspec-constr-count` specializations of a function, and a call that it
+  does not specialize passes boxed arguments or an allocated state. Also,
+  SpecConstr can leave a call with a known constructor on a general
+  specialization, even when a specialization for that constructor exists.
+  This happens, for example, when an equation of a step function yields an
+  element from inside a local loop: return `Skip` with the next state
+  instead of looping.
+* Whether worker/wrapper unboxes the arguments of a function. This depends
+  on the strictness of the arguments, not on inlining. Make the arguments
+  of local helper functions strict; a bang in one equation does not make
+  the function strict in that argument, every equation must force it.
+* The size of the code. The plugin inlines more code, and SpecConstr with
+  `SPEC` can create many copies of a loop, so a module can need much more
+  memory to compile.
+
+The plugin reports only the constructors of types with a `Fuse`
+annotation, so it does not report these cases unless the state type has
+the annotation. When the code allocates in a loop with the plugin, look at
+the Core of the loop for a constructor or a boxed argument that is passed
+to the consumer loop or to another local function.
+
 ## See also
 
 If you are a library author looking to annotate the types, you need to
