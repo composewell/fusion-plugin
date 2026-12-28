@@ -56,7 +56,10 @@ import Data.Maybe (fromMaybe)
 import System.FilePath ((</>))
 import qualified Data.Map.Strict as Map
 
-#if MIN_VERSION_ghc(9,6,0)
+#if MIN_VERSION_ghc(9,14,2)
+import GHC.Core.Opt.Simplify.Env (SimplMode(..), SimplPhase(..))
+import GHC.Core.Opt.Simplify (SimplifyOpts(..))
+#elif MIN_VERSION_ghc(9,6,0)
 import GHC.Core.Opt.Simplify.Env (SimplMode(..))
 import GHC.Core.Opt.Simplify (SimplifyOpts(..))
 #endif
@@ -488,7 +491,18 @@ insertAfterSimplPhase0 origTodos ourTodos report =
   where
     go False [] = error "Simplifier phase 0/\"main\" not found"
     go True [] = []
-#if MIN_VERSION_ghc(9,6,0)
+#if MIN_VERSION_ghc(9,14,2)
+    go _ (todo@(CoreDoSimplify
+        (SimplifyOpts
+            { so_mode =
+                (SimplMode
+                    { sm_phase = SimplPhase (Phase 0)
+                    , sm_names = ["main"]
+                    }
+                )
+            }
+        )):todos)
+#elif MIN_VERSION_ghc(9,6,0)
     go _ (todo@(CoreDoSimplify
         (SimplifyOpts
             { so_mode =

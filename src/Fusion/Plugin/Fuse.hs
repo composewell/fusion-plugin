@@ -55,7 +55,9 @@ import Fusion.Plugin.Common
     , showWithUnique
     )
 
-#if MIN_VERSION_ghc(9,0,0)
+#if MIN_VERSION_ghc(9,14,2)
+#define IS_ACTIVE isActiveInPhase (Phase 0)
+#elif MIN_VERSION_ghc(9,0,0)
 #define IS_ACTIVE isActive (Phase 0)
 #else
 #define IS_ACTIVE isActiveIn 0
