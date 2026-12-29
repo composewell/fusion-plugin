@@ -63,14 +63,18 @@ isMessage :: String -> Bool
 isMessage line =
     prefix `isPrefixOf` line && not ("Checking bindings" `isInfixOf` line)
 
--- | Sort the items of the list at the end of a message, such as the types in
--- "found forbidden constructions [A, B]". The plugin does not print them in
--- a fixed order.
-sortList :: String -> String
-sortList msg =
+-- | Sort the items of each list in a message, such as the types in "found
+-- forbidden constructions [A, B]". The plugin does not print them in a fixed
+-- order.
+sortLists :: String -> String
+sortLists msg =
     case break (== '[') msg of
-        (start, '[' : rest) | not (null rest) && last rest == ']' ->
-            start ++ "[" ++ intercalate ", " (sort (items (init rest))) ++ "]"
+        (start, '[' : rest) ->
+            case break (== ']') rest of
+                (list, ']' : more) ->
+                    start ++ "[" ++ intercalate ", " (sort (items list)) ++ "]"
+                        ++ sortLists more
+                _ -> msg
         _ -> msg
 
     where
@@ -90,8 +94,8 @@ expectMessages expected (code, output) =
 
     where
 
-    wanted = sort (map (sortList . (prefix ++)) expected)
-    actual = sort (map sortList (filter isMessage output))
+    wanted = sort (map (sortLists . (prefix ++)) expected)
+    actual = sort (map sortLists (filter isMessage output))
 
 -- | Check that the compilation fails and prints a message that contains the
 -- given text.
@@ -125,6 +129,12 @@ tests root =
     , ( "Permit lists ignore the hits that cost nothing at run time"
       , expectMessages zeroCost <$> run "ZeroCost" []
       )
+    , ( "Function names in Permit lists allow their call boundaries"
+      , expectMessages callees <$> run "Callees" []
+      )
+    , ( "A data constructor name in a Permit list is an error"
+      , expectFailure "lists data constructor(s)" <$> run "BadName" []
+      )
     ]
 
     where
@@ -144,37 +154,67 @@ tests root =
         , "staleMaybe: redundant PermitConstructions entries (safe to"
             ++ " remove): [" ++ maybeType ++ "]"
         , "staleMaybe: " ++ constructions [intType]
-        , "forbidMaybe: " ++ constructions [maybeType]
-        , "fusible: " ++ constructions [intType, "Types.Step"]
-        , "matchBool: found forbidden pattern matches [" ++ boolType ++ "]"
-        , "coldError: " ++ constructions [maybeType]
-        , "hotStack: " ++ constructions (stackTypes ++ hotStackInt)
+        , "forbidMaybe: found forbidden constructions at the calls to"
+            ++ " ZeroCost.useMaybe: [" ++ maybeType ++ "]"
+        , "fusible: " ++ constructions [intType]
+            ++ "; at the calls to ZeroCost.useAny: [Types.Step]"
+        , "matchBool: found forbidden pattern matches at the calls to"
+            ++ " ZeroCost.getBool: [" ++ boolType ++ "]"
+        , "coldError: found forbidden constructions at the calls to"
+            ++ " ZeroCost.useMaybe: [" ++ maybeType ++ "]"
+        , "hotStack: "
+            ++ constructions ([srcLoc, callStack] ++ hotStackInt)
+            ++ ipAt "ZeroCost.withStack"
         , "hotStack: found forbidden type classes [" ++ ipClass ++ "]"
         , "caught: "
             ++ constructions
-                ([eitherType, errorCall, intType] ++ stackTypes)
-        , "lambdaArg: " ++ constructions (intType : stackTypes)
-        , "noExit: " ++ constructions [intType]
+                [eitherType, errorCall, intType, srcLoc, callStack]
+            ++ ipAt "GHC.Internal.IO.throwIO"
+        , "lambdaArg: " ++ constructions [intType, srcLoc, callStack]
+            ++ ipAt "GHC.Internal.Err.error"
+        , "noExit: found forbidden constructions at the calls to "
+            ++ primModule ++ ".writeMutVar#: [" ++ intType ++ "]"
         ]
+
+    callees =
+        [ "fusibleCall: " ++ constructions [intType]
+            ++ "; at the calls to Callees.useAny: [Types.Step]"
+        , "ioCall: " ++ patternMatches [intType]
+            ++ "; at the calls to Callees.lookupRef: ["
+            ++ maybeType ++ ", " ++ intType ++ "]"
+            ++ readMutVar
+        , "ioCallPermitted: " ++ patternMatches [intType] ++ readMutVar
+        , "staleFunction: redundant PermitConstructions entries (safe to"
+            ++ " remove): [Callees.useAny]"
+        ]
+
+    readMutVar =
+        "; at the calls to " ++ primModule ++ ".readMutVar#: [" ++ intType
+            ++ "]"
+
+    patternMatches types =
+        "found forbidden pattern matches [" ++ intercalate ", " types ++ "]"
 
     constructions types =
         "found forbidden constructions [" ++ intercalate ", " types ++ "]"
 
     -- The names of the types depend on the version of GHC. The modules of
     -- base that define them moved to ghc-internal in GHC 9.10, and those of
-    -- ghc-prim in GHC 9.14. GHC 9.14 also constructs the IP dictionary, and
-    -- the SrcLoc fields are no longer boxed Ints.
+    -- ghc-prim in GHC 9.14. GHC 9.14 also constructs the IP dictionary that
+    -- it passes to a function, and the SrcLoc fields are no longer boxed Ints.
 #if __GLASGOW_HASKELL__ >= 914
     intType = "GHC.Internal.Types.Int"
     boolType = "GHC.Internal.Types.Bool"
     ipClass = "GHC.Internal.Classes.IP"
-    stackTypes = [srcLoc, callStack, ipClass]
+    primModule = "GHC.Internal.Prim"
+    ipAt f = "; at the calls to " ++ f ++ ": [" ++ ipClass ++ "]"
     hotStackInt = []
 #else
     intType = "GHC.Types.Int"
     boolType = "GHC.Types.Bool"
     ipClass = "GHC.Classes.IP"
-    stackTypes = [srcLoc, callStack]
+    primModule = "GHC.Prim"
+    ipAt _ = ""
     hotStackInt = [intType]
 #endif
 #if __GLASGOW_HASKELL__ >= 910
