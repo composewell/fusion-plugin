@@ -215,6 +215,40 @@ If any of the types in the permitted list is not actually found in the
 binding, a warning is emitted so that stale entries can be removed from
 the list.
 
+### Permitting the Call Boundaries of a Function
+
+A call to a function that is not inlined boxes its arguments, and the
+caller matches on its boxed result. These types remain even when
+everything else fuses. To allow them, list the function, a value name with
+a single quote, in a `Permit...` list:
+```haskell
+{-# ANN function (PermitConstructions [''FlattenState, 'hGetBuf]) #-}
+```
+
+A function in the list allows the constructions passed to the function,
+directly or as fields of a constructor, and the matches on its result,
+including the fields of the result. A worker or a specialization of the
+function, such as `$whGetBuf`, counts as the function. GHC defines many IO
+functions as a cast of a generated function, for example `hGetBufSome` as a
+cast of `hGetBufSome1`, and the callers call the generated function. Naming
+`'hGetBufSome` also allows the calls to `hGetBufSome1`, and the report
+shows the generated name. The other code of
+the binding is inspected as before, so `''FlattenState` is a type that
+does not fuse, and `'hGetBuf` is a call that is not inlined.
+
+A `Fuse` annotated type at a permitted call is still reported, because a
+match on the `Step` that a step function returns is the usual way that
+fusion fails. A data constructor name, such as `'I#`, is an error; list
+the type, such as `''Int`, instead.
+
+The report lists the hits at the calls to each function that a `Permit...`
+list can name separately, so that you can see which call causes them:
+```
+fusion-plugin: f: found forbidden constructions [M.T]; at the calls to N.g: [GHC.Types.Int]
+```
+If no hit is at a call to a permitted function, the function is reported
+as a redundant entry.
+
 ### Including Unboxed Types in the Inspection
 
 By default unboxed types (e.g. `Int#`, unboxed tuples and sums) are
