@@ -141,7 +141,7 @@ each has an analogous `...PatternMatches` counterpart.
 import Fusion.Plugin.Types (InspectConstructions(..), InspectPatternMatches(..))
 ```
 
-The whole system reduces to four simple rules:
+The whole system reduces to five simple rules:
 
 * A type explicitly listed in a `Forbid...` annotation is **always reported**
   (forbidden).
@@ -152,6 +152,8 @@ The whole system reduces to four simple rules:
 * By default unboxed types are implicitly in the permitted list. The
   `inspect-unboxed` plugin option means **unboxed types are no longer
   implicitly permitted**.
+* A `Permit...` annotation **does not report the hits that cost nothing at
+  run time**, except the hits on `Fuse` annotated types. See below.
 
 ### Forbidding Only Selected Types
 
@@ -226,6 +228,27 @@ list to allow them, forbidden list is not affected by this option.
 ghc-options: -fplugin-opt=Fusion.Plugin:inspect-unboxed
 ```
 
+### Hits that Cost Nothing at Run Time
+
+A `Permit...` annotation does not report the following hits, so they need
+no entries in the permitted list:
+
+* Everything in cold code. Cold code runs at most once before the
+  computation ends, for example a call to `error` or `throwIO`, together
+  with the call stack and the message that it builds. However, a throw
+  inside a lambda, inside an argument of a call, or inside a let binding
+  that is not a join point is not cold, because a `catch` may return from
+  it. The plugin cannot see whether the function that receives such code
+  catches the exception. A loop without an exit is not cold either.
+* A construction of a constructor without fields, such as `True`, `()` or
+  `Nothing`. It does not allocate. A pattern match on such a type is still
+  reported.
+* `UnsafeEquality`, which `unsafeCoerce` matches on. GHC removes these
+  matches when it generates code.
+
+A `Fuse` annotated type is reported even in these cases, and a
+`Forbid...` annotation reports its types everywhere.
+
 ### Inspecting type class dictionaries
 
 To check the presence or absence of type classes in the Core of a binding,
@@ -251,7 +274,9 @@ function1 :: ...
 function2 :: ...
 ```
 If any of the permitted type classes is not actually found in the binding, a
-warning is emitted so that stale entries can be removed from the list.
+warning is emitted so that stale entries can be removed from the list. With
+`PermitTypeClasses`, the classes in cold code are not reported, see
+[Hits that Cost Nothing at Run Time](#hits-that-cost-nothing-at-run-time).
 
 ### Inspecting Core Size of a Function
 

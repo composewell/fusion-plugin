@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE TemplateHaskell #-}
 
 -- | Compile the modules in @test/fixtures@ with the plugin and check the
@@ -5,7 +6,7 @@
 module Main (main) where
 
 import Control.Monad (unless)
-import Data.List (isInfixOf, isPrefixOf, sort, (\\))
+import Data.List (intercalate, isInfixOf, isPrefixOf, sort, (\\))
 import System.Directory (createDirectoryIfMissing)
 import System.Environment (getExecutablePath)
 import System.Exit (ExitCode(..), exitFailure)
@@ -62,6 +63,23 @@ isMessage :: String -> Bool
 isMessage line =
     prefix `isPrefixOf` line && not ("Checking bindings" `isInfixOf` line)
 
+-- | Sort the items of the list at the end of a message, such as the types in
+-- "found forbidden constructions [A, B]". The plugin does not print them in
+-- a fixed order.
+sortList :: String -> String
+sortList msg =
+    case break (== '[') msg of
+        (start, '[' : rest) | not (null rest) && last rest == ']' ->
+            start ++ "[" ++ intercalate ", " (sort (items (init rest))) ++ "]"
+        _ -> msg
+
+    where
+
+    items str =
+        case break (== ',') str of
+            (item, ',' : ' ' : more) -> item : items more
+            (item, _) -> [item]
+
 -- | Check that the compilation succeeds and that exactly the given messages
 -- are printed, in any order.
 expectMessages :: [String] -> (ExitCode, [String]) -> [String]
@@ -72,8 +90,8 @@ expectMessages expected (code, output) =
 
     where
 
-    wanted = sort (map (prefix ++) expected)
-    actual = sort (filter isMessage output)
+    wanted = sort (map (sortList . (prefix ++)) expected)
+    actual = sort (map sortList (filter isMessage output))
 
 -- | Check that the compilation fails and prints a message that contains the
 -- given text.
@@ -104,6 +122,9 @@ tests root =
     , ( "Violations do not fail the build without werror"
       , expectMessages unfused <$> run "Unfused" []
       )
+    , ( "Permit lists ignore the hits that cost nothing at run time"
+      , expectMessages zeroCost <$> run "ZeroCost" []
+      )
     ]
 
     where
@@ -117,6 +138,58 @@ tests root =
         , "noFuseTypes: " ++ consumedVar
         , "notFusible: found forbidden constructions [Unfused.Local]"
         ]
+
+    zeroCost =
+        [ "nullary: " ++ constructions [intType]
+        , "staleMaybe: redundant PermitConstructions entries (safe to"
+            ++ " remove): [" ++ maybeType ++ "]"
+        , "staleMaybe: " ++ constructions [intType]
+        , "forbidMaybe: " ++ constructions [maybeType]
+        , "fusible: " ++ constructions [intType, "Types.Step"]
+        , "matchBool: found forbidden pattern matches [" ++ boolType ++ "]"
+        , "coldError: " ++ constructions [maybeType]
+        , "hotStack: " ++ constructions (stackTypes ++ hotStackInt)
+        , "hotStack: found forbidden type classes [" ++ ipClass ++ "]"
+        , "caught: "
+            ++ constructions
+                ([eitherType, errorCall, intType] ++ stackTypes)
+        , "lambdaArg: " ++ constructions (intType : stackTypes)
+        , "noExit: " ++ constructions [intType]
+        ]
+
+    constructions types =
+        "found forbidden constructions [" ++ intercalate ", " types ++ "]"
+
+    -- The names of the types depend on the version of GHC. The modules of
+    -- base that define them moved to ghc-internal in GHC 9.10, and those of
+    -- ghc-prim in GHC 9.14. GHC 9.14 also constructs the IP dictionary, and
+    -- the SrcLoc fields are no longer boxed Ints.
+#if __GLASGOW_HASKELL__ >= 914
+    intType = "GHC.Internal.Types.Int"
+    boolType = "GHC.Internal.Types.Bool"
+    ipClass = "GHC.Internal.Classes.IP"
+    stackTypes = [srcLoc, callStack, ipClass]
+    hotStackInt = []
+#else
+    intType = "GHC.Types.Int"
+    boolType = "GHC.Types.Bool"
+    ipClass = "GHC.Classes.IP"
+    stackTypes = [srcLoc, callStack]
+    hotStackInt = [intType]
+#endif
+#if __GLASGOW_HASKELL__ >= 910
+    maybeType = "GHC.Internal.Maybe.Maybe"
+    eitherType = "GHC.Internal.Data.Either.Either"
+    errorCall = "GHC.Internal.Exception.ErrorCall"
+    srcLoc = "GHC.Internal.Stack.Types.SrcLoc"
+    callStack = "GHC.Internal.Stack.Types.CallStack"
+#else
+    maybeType = "GHC.Maybe.Maybe"
+    eitherType = "Data.Either.Either"
+    errorCall = "GHC.Exception.ErrorCall"
+    srcLoc = "GHC.Stack.Types.SrcLoc"
+    callStack = "GHC.Stack.Types.CallStack"
+#endif
 
     consumedVar =
         "note: fusible type(s) consumed as var references, not constructed:"

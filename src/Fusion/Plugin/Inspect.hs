@@ -30,6 +30,15 @@ import GHC.Utils.Panic (throwGhcExceptionIO, GhcException(ProgramError))
 import Panic (throwGhcExceptionIO, GhcException(ProgramError))
 #endif
 
+-- Cold code
+#if MIN_VERSION_ghc(9,6,0)
+import GHC.Core.Opt.Arity (exprIsDeadEnd)
+#elif MIN_VERSION_ghc(9,0,0)
+import GHC.Core.Utils (exprIsDeadEnd)
+#else
+import CoreUtils (exprIsBottom)
+#endif
+
 -- Core size reporting
 #if MIN_VERSION_ghc(9,0,0)
 import GHC.Core.Stats (exprStats, CoreStats(cs_tm))
@@ -175,14 +184,202 @@ participatesInCycle allBinds v e0 = reach (refsOf e0) emptyVarSet
                 Just e  -> reach (refsOf e ++ ws) (extendVarSet seen w)
                 Nothing -> reach ws (extendVarSet seen w)
 
+-------------------------------------------------------------------------------
+-- Cold code
+-------------------------------------------------------------------------------
+
+#if !MIN_VERSION_ghc(9,0,0)
+exprIsDeadEnd :: CoreExpr -> Bool
+exprIsDeadEnd = exprIsBottom
+#endif
+
+-- | The state of a traversal that finds cold code. Cold code runs at most
+-- once before the computation ends, for example a call to 'error', so its
+-- cost does not grow with the number of elements. With a @Permit...@
+-- annotation, the hits in cold code are not reported, except the hits on a
+-- 'Fuse' type.
+--
+-- An expression is cold if GHC considers it a dead end ('exprIsDeadEnd'),
+-- it is not deferred (see 'csDeferred'), and it cannot be a loop (see
+-- 'csLoops'). Everything below a cold expression is cold.
+data ColdState = ColdState
+    { csActive :: Bool
+    -- ^ Whether to find cold code at all.
+    , csCold :: Bool
+    -- ^ The current expression is cold.
+    , csDeferred :: Bool
+    -- ^ The current expression may be evaluated later, possibly for every
+    -- element. This is the case for an argument of a call, the body of a
+    -- value lambda, and the RHS of a let binding that is not a join point.
+    -- The function that receives it may catch the exception, as @catch#@
+    -- does with its action, so it is never cold.
+    , csLoops :: VarSet
+    -- ^ The recursive binders in scope. A loop without an exit is a dead
+    -- end, but it is the hot path, so an expression that refers to one of
+    -- these binders is not cold.
+    }
+
+-- | The state at the start of the body of a binding.
+coldStart :: Bool -> Bool -> Bool -> VarSet -> ColdState
+coldStart active cold deferred loops =
+    ColdState
+        { csActive = active
+        , csCold = cold
+        , csDeferred = deferred
+        , csLoops = loops
+        }
+
+-- | True if the expression contains a recursive binding, which may be a loop
+-- without an exit.
+hasRecBind :: CoreExpr -> Bool
+hasRecBind (Let (Rec _) _) = True
+hasRecBind (Let (NonRec _ e1) e2) = hasRecBind e1 || hasRecBind e2
+hasRecBind (App e1 e2) = hasRecBind e1 || hasRecBind e2
+hasRecBind (Lam _ e) = hasRecBind e
+hasRecBind (Case e _ _ alts) =
+    hasRecBind e || any (\(ALT_CONSTR(_,_,e1)) -> hasRecBind e1) alts
+hasRecBind (Cast e _) = hasRecBind e
+hasRecBind (Tick _ e) = hasRecBind e
+hasRecBind _ = False
+
+-- | The state for the given expression, which is a subexpression of the
+-- expression of the given state.
+coldEnter :: ColdState -> CoreExpr -> ColdState
+coldEnter cs e
+    | csActive cs
+    , not (csCold cs)
+    , not (csDeferred cs)
+    , exprIsDeadEnd e
+    , not (hasRecBind e)
+    , disjointVarSet (exprFreeVars e) (csLoops cs) = cs { csCold = True }
+    | otherwise = cs
+
+-- | The state for an expression that may be evaluated later (see
+-- 'csDeferred').
+coldDefer :: ColdState -> ColdState
+coldDefer cs = cs { csDeferred = True }
+
+-- | The state in the scope of recursive binders (see 'csLoops').
+coldLoops :: [Var] -> ColdState -> ColdState
+coldLoops vs cs = cs { csLoops = extendVarSetList (csLoops cs) vs }
+
+-- | The variables, both occurrences and binders, and the types that occur in
+-- an expression outside cold code. The 'Bool' is 'True' for an item in
+-- deferred code (see 'csDeferred').
+nonColdItems :: ColdState -> CoreExpr -> [(Bool, Either Var Type)]
+nonColdItems = go
+
+    where
+
+    go cs e =
+        let cs1 = coldEnter cs e
+        in if csCold cs1 then [] else goE cs1 e
+
+    item cs x = (csDeferred cs, x)
+
+    goE cs (Var v) = [item cs (Left v)]
+    goE _ (Lit _) = []
+    goE cs e@(App _ _) =
+        let (fun, args) = collectArgs e
+        in go cs fun ++ concatMap (go (coldDefer cs)) args
+    goE cs (Lam b e) =
+        item cs (Left b) : go (if isId b then coldDefer cs else cs) e
+    goE cs (Let b e) =
+        let cs1 =
+                case b of
+                    Rec bs -> coldLoops (map fst bs) cs
+                    NonRec _ _ -> cs
+        in goBind cs1 b ++ go cs1 e
+    goE cs (Case e b t alts) =
+        go cs e
+            ++ [item cs (Left b), item cs (Right t)]
+            ++ concatMap (goAlt cs) alts
+    goE cs (Cast e _) = go cs e
+    goE cs (Tick _ e) = go cs e
+    goE cs (Type t) = [item cs (Right t)]
+    goE _ (Coercion _) = []
+
+    goAlt cs (ALT_CONSTR(_,bs,e)) = map (item cs . Left) bs ++ go cs e
+
+    goBind cs (NonRec b e) = item cs (Left b) : goRhs cs b e
+    goBind cs (Rec bs) =
+        concatMap (\(b, e) -> item cs (Left b) : goRhs cs b e) bs
+
+    goRhs cs b e
+        | isJoinId b =
+            let (bs, body) = collectNBinders (idJoinArity b) e
+            in map (item cs . Left) bs ++ go cs body
+        | otherwise = go (coldDefer cs) e
+
+-- | The recursive members of the closure of a binding (see 'csLoops').
+closureLoops :: [(CoreBndr, CoreExpr)] -> CoreBndr -> VarSet
+closureLoops allBinds root =
+    mkVarSet
+        [ v
+        | (v, e) <- binderClosure allBinds root
+        , participatesInCycle allBinds v e
+        ]
+
+-- | The members of the closure of a binding that run outside cold code.
+data HotMembers = HotMembers
+    { hmHot :: VarSet
+    -- ^ The members that the binding uses outside cold code, directly or
+    -- through other such members. The other members, for example a floated
+    -- @lvl@ binding that only calls 'error', are cold.
+    , hmDeferred :: VarSet
+    -- ^ The hot members that are used in deferred code (see 'csDeferred'),
+    -- directly or through other such members. All their code is deferred.
+    }
+
+-- | Find the hot members of the closure of a binding (see 'HotMembers').
+hotMembers :: [(CoreBndr, CoreExpr)] -> CoreBndr -> HotMembers
+hotMembers allBinds root = go [(root, False)] emptyVarSet emptyVarSet
+
+    where
+
+    closure = binderClosure allBinds root
+    topSet = mkVarSet (map fst closure)
+    loops = closureLoops allBinds root
+
+    refs deferred e =
+        [ (v, d)
+        | (d, Left v) <- nonColdItems (coldStart True False deferred loops)
+                            (snd (collectBinders e))
+        , v `elemVarSet` topSet
+        ]
+
+    -- A member is visited again if it is first reached from code that is not
+    -- deferred, and later from deferred code.
+    go [] hot deferred = HotMembers hot deferred
+    go ((v, d) : vs) hot deferred
+        | v `elemVarSet` deferred = go vs hot deferred
+        | v `elemVarSet` hot && not d = go vs hot deferred
+        | otherwise =
+            let hot1 = extendVarSet hot v
+                deferred1 = if d then extendVarSet deferred v else deferred
+            in case lookup v closure of
+                Just e -> go (refs d e ++ vs) hot1 deferred1
+                Nothing -> go vs hot1 deferred1
+
+-- | The state at the start of the body of a member of the closure of a
+-- binding. The first argument is 'True' if cold code is to be found.
+memberColdState
+    :: Bool -> HotMembers -> VarSet -> CoreBndr -> ColdState
+memberColdState active hm loops v =
+    coldStart
+        active
+        (active && not (v `elemVarSet` hmHot hm))
+        (v `elemVarSet` hmDeferred hm)
+        loops
+
 -- | Report whether data constructors of interest are case matched or returned
 -- anywhere in the binders, not just case match on entry or construction on
 -- return.
 --
 containsAnns
-    :: DynFlags -> (Name -> Bool) -> Bool -> CoreBind
-    -> [([CoreBind], Context)]
-containsAnns dflags isInteresting boundaryEligible bind =
+    :: DynFlags -> (Name -> Bool) -> Bool -> (Context -> Bool) -> ColdState
+    -> CoreBind -> [([CoreBind], Context)]
+containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
     -- 'parents' is the current binder's let-parent chain (extended on entry to
     -- each let). 'lams' holds the binding's own top-level parameters: a @case@
     -- on one of them is a boundary unpack (see 'Context'). It is seeded once,
@@ -210,7 +407,7 @@ containsAnns dflags isInteresting boundaryEligible bind =
                  | otherwise        = emptyVarSet
             -- The body is in return position only for an eligible binding;
             -- there its tail constructions are the unavoidable output repack.
-        in go boundaryEligible lams [b] body
+        in go boundaryEligible lams [b] cs0 body
     goBind (Rec bs) = bs >>= (\(v, e) -> goBind (NonRec v e))
 
     -- A @case@ scrutinee is a boundary unpack when, after peeling any 'Cast' or
@@ -258,9 +455,23 @@ containsAnns dflags isInteresting boundaryEligible bind =
                 [(parents, CaseScrut boundary bndr)]
             _ -> []
 
+    -- Drop the hits in cold code that the caller does not want reported (see
+    -- 'ColdState').
+    emit :: ColdState -> [([CoreBind], Context)] -> [([CoreBind], Context)]
+    emit cs hits
+        | csCold cs = filter (not . dropCold . snd) hits
+        | otherwise = hits
+
     -- The 'Bool' is 'inRet': whether the current position is the binding's
     -- return/tail position, used to flag a construction as an output boundary.
-    go :: Bool -> VarSet -> [CoreBind] -> CoreExpr -> [([CoreBind], Context)]
+    go
+        :: Bool -> VarSet -> [CoreBind] -> ColdState -> CoreExpr
+        -> [([CoreBind], Context)]
+    go inRet lams parents cs e = goE inRet lams parents (coldEnter cs e) e
+
+    goE
+        :: Bool -> VarSet -> [CoreBind] -> ColdState -> CoreExpr
+        -> [([CoreBind], Context)]
 
     -- Match and record the case alternative if it contains a constructor
     -- annotated with "Fuse", and traverse both the scrutinee and the Alt
@@ -270,11 +481,11 @@ containsAnns dflags isInteresting boundaryEligible bind =
     -- 'foldBreak'), which lands in the scrutinee of the outer result-unpacking
     -- @case (# _, _ #)@. The scrutinee is not in return position; each alt
     -- inherits the case's return position.
-    go inRet lams parents (Case scrut caseBndr _ alts) =
+    goE inRet lams parents cs (Case scrut caseBndr _ alts) =
         let binders =
-                   go False lams parents scrut
+                   go False lams parents cs scrut
                 ++ (alts >>= (\(ALT_CONSTR(_,_,expr1)) ->
-                                  go inRet lams parents expr1))
+                                  go inRet lams parents cs expr1))
             boundary = isBoundaryScrut lams scrut
             hit =
                 case altsContainsAnn dflags isInteresting alts of
@@ -285,50 +496,66 @@ containsAnns dflags isInteresting boundaryEligible bind =
                     -- type -- otherwise e.g. `case s of _ -> ...` with `s ::
                     -- SPEC` would go unreported.
                     Nothing -> scrutHit parents boundary caseBndr
-        in hit ++ binders
+        in emit cs hit ++ binders
 
     -- A construction's fields stay in return position; the arguments of an
     -- ordinary call/jump are consumed inputs, so they leave return position.
-    go inRet lams parents e@(App _ _) =
+    -- An argument may be evaluated later, so it is never cold (see
+    -- 'ColdState').
+    goE inRet lams parents cs e@(App _ _) =
         let (fun, args) = collectArgs e
             hit = case fun of
                 Var i -> dataConHit inRet parents i
                 _ -> []
             argRet = inRet && isConApp fun
-        in hit
-            ++ go inRet lams parents fun
-            ++ concatMap (go argRet lams parents) args
+        in emit cs hit
+            ++ go inRet lams parents cs fun
+            ++ concatMap (go argRet lams parents (coldDefer cs)) args
 
-    go inRet _ parents (Var i) = dataConHit inRet parents i
+    goE inRet _ parents cs (Var i) = emit cs (dataConHit inRet parents i)
 
     -- Recursive traversal
-    go inRet lams parents (Let bndr expr1) =
-        goLet lams parents bndr ++ go inRet lams parents expr1
+    goE inRet lams parents cs (Let bndr expr1) =
+        let cs1 =
+                case bndr of
+                    Rec bs -> coldLoops (map fst bs) cs
+                    NonRec _ _ -> cs
+        in goLet lams parents cs1 bndr ++ go inRet lams parents cs1 expr1
     -- A lambda nested below the top-level parameters (a stepper, join point or
     -- continuation) binds a value produced within the binding, not one handed in
     -- from outside, so it does /not/ extend 'lams'; nor is its body the outer
     -- binding's return, so 'inRet' drops to 'False'. Only the RHS's leading
-    -- lambdas, seeded in 'goBind', are boundary parameters.
-    go _ lams parents (Lam _ expr1) = go False lams parents expr1
-    go inRet lams parents (Cast expr1 _) = go inRet lams parents expr1
+    -- lambdas, seeded in 'goBind', are boundary parameters. The body of a
+    -- value lambda may run later, so it is never cold (see 'ColdState').
+    goE _ lams parents cs (Lam b expr1) =
+        go False lams parents (if isId b then coldDefer cs else cs) expr1
+    goE inRet lams parents cs (Cast expr1 _) = go inRet lams parents cs expr1
 
     -- A 'Tick' (cost-centre, HPC, or debug/source note, present under -prof,
     -- -fhpc, or -g) wraps a sub-expression, which may itself contain matches or
     -- constructions, so descend into it.
-    go inRet lams parents (Tick _ expr1) = go inRet lams parents expr1
+    goE inRet lams parents cs (Tick _ expr1) = go inRet lams parents cs expr1
 
     -- These carry no sub-expression to traverse.
-    go _ _ _ (Lit _) = []
-    go _ _ _ (Type _) = []
-    go _ _ _ (Coercion _) = []
+    goE _ _ _ _ (Lit _) = []
+    goE _ _ _ _ (Type _) = []
+    goE _ _ _ _ (Coercion _) = []
 
     -- A let-bound RHS is not the binding's return value (conservatively: we do
     -- not chase a let-bound construction that is later returned through its
-    -- binder), so it is traversed with 'inRet' = 'False'.
-    goLet :: VarSet -> [CoreBind] -> CoreBind -> [([CoreBind], Context)]
-    goLet lams parents bndr@(NonRec _ expr1) = go False lams (bndr : parents) expr1
-    goLet lams parents (Rec bs) =
-        bs >>= (\(b, expr1) -> goLet lams parents $ NonRec b expr1)
+    -- binder), so it is traversed with 'inRet' = 'False'. The RHS of a join
+    -- point runs when it is jumped to, but any other RHS may be evaluated
+    -- later, so it is never cold (see 'ColdState').
+    goLet
+        :: VarSet -> [CoreBind] -> ColdState -> CoreBind
+        -> [([CoreBind], Context)]
+    goLet lams parents cs bndr@(NonRec b expr1)
+        | isJoinId b =
+            let (_, body) = collectNBinders (idJoinArity b) expr1
+            in go False lams (bndr : parents) cs body
+        | otherwise = go False lams (bndr : parents) (coldDefer cs) expr1
+    goLet lams parents cs (Rec bs) =
+        bs >>= (\(b, expr1) -> goLet lams parents cs $ NonRec b expr1)
 
 contextTyConName :: Context -> Maybe Name
 contextTyConName (CaseAlt _ (ALT_CONSTR(DataAlt dcon,_,_))) =
@@ -419,6 +646,30 @@ isBoxedHit (Constr _ con) =
 keepBoxedOnly
     :: [([CoreBind], Context)] -> [([CoreBind], Context)]
 keepBoxedOnly = filter (isBoxedHit . snd)
+
+-- | True for a construction of a constructor without fields, such as @True@
+-- or @Nothing@. Such a constructor is a static closure, so building it does
+-- not allocate. A match on such a type still costs a branch, so a match is
+-- not included.
+isNullaryConstruction :: Context -> Bool
+isNullaryConstruction (Constr _ con) =
+    case isDataConId_maybe con of
+        Just dcon -> dataConRepArity dcon == 0
+        Nothing -> False
+isNullaryConstruction _ = False
+
+-- | True for a hit on @UnsafeEquality@. CorePrep removes the matches on
+-- @unsafeEqualityProof@, so no code remains for them.
+isUnsafeEqualityHit :: Context -> Bool
+isUnsafeEqualityHit ctx =
+    case contextTyConName ctx of
+        Just n ->
+            getOccString n == "UnsafeEquality"
+                && maybe False
+                    (DL.isSuffixOf "Unsafe.Coerce" . moduleNameString
+                        . moduleName)
+                    (nameModule_maybe n)
+        Nothing -> False
 
 forbidding :: Bool -> UNIQ_FM -> [Name] -> Name -> Bool
 forbidding inspectFused anns names n =
@@ -634,7 +885,18 @@ reportInspected
                    inspectUnboxed
                 || isBoxedHit ctx
                 || maybe False (`elem` explicit) (contextTyConName ctx)
+            -- With a Permit list, the hits that cost nothing at run time are
+            -- not reported, except the Fuse types.
+            permit = isJust (niPermit ni)
+            isFuseHit ctx =
+                maybe False (isJust . lookupUFM anns) (contextTyConName ctx)
+            dropZeroCost ctx = permit && not (isFuseHit ctx)
+            notZeroCost (_, ctx) =
+                not (dropZeroCost ctx
+                    && (isNullaryConstruction ctx || isUnsafeEqualityHit ctx))
+            coldState = memberColdState permit hot loops
         let allHits = filter (inPosition . snd)
+                    $ filter notZeroCost
                     $ filter keep
                     $ filter (\(_, ctx) ->
                                   inspectBoundaries || not (isBoundary ctx))
@@ -647,6 +909,7 @@ reportInspected
                         (\(v, e) ->
                             containsAnns dflags isInteresting
                                 (boundaryEligibleBinder allBinds b v e)
+                                dropZeroCost (coldState v)
                                 (NonRec v e))
                         (binderClosure allBinds b)
             results = filterExcluded exclusion allHits
@@ -659,6 +922,10 @@ reportInspected
                 ReportWarn -> terse ni results
                 _ -> detailed ni results
             return 1
+
+    -- Evaluated only with a Permit list.
+    hot = hotMembers allBinds b
+    loops = closureLoops allBinds b
 
     -- Warn about "permit" (allowlist) entries that never occur in the
     -- binding, so that stale types can be pruned from the permit list. The
@@ -736,41 +1003,33 @@ reportInspected _ _ _ _ _ _ _ _ _ (Rec _) =
 -- Inspect the presence/absence of type classes in a binding's Core
 -------------------------------------------------------------------------------
 
--- | Collect the class 'TyCon's appearing anywhere in the Core of a binding. A
--- type class manifests in Core as a dictionary; its type has the class 'TyCon'
--- at the head (see 'isClassTyCon'). We gather the 'TyCon's mentioned by the
--- type of every 'Var', binder, case scrutinee and 'Type' node in the RHS and
--- keep those that are classes.
-classTyConsInBind :: CoreBind -> [TyCon]
-classTyConsInBind bind =
+-- | Collect the class 'TyCon's appearing in the Core of a binding outside
+-- cold code (see 'ColdState'). A type class manifests in Core as a
+-- dictionary; its type has the class 'TyCon' at the head (see
+-- 'isClassTyCon'). We gather the 'TyCon's mentioned by the type of every
+-- 'Var', binder, case scrutinee and 'Type' node in the RHS and keep those
+-- that are classes.
+classTyConsInBind :: ColdState -> CoreBind -> [TyCon]
+classTyConsInBind cs bind =
     nonDetEltsUniqSet (goBind bind)
 
     where
 
     fromType t = filterUniqSet isClassTyCon (tyConsOfType t)
 
-    go (Var i) = fromType (varType i)
-    go (Lit _) = emptyUniqSet
-    go (App e1 e2) = go e1 `unionUniqSets` go e2
-    go (Lam b e) = fromType (varType b) `unionUniqSets` go e
-    go (Let b e) = goBind b `unionUniqSets` go e
-    go (Case e b t alts) =
-        go e
-            `unionUniqSets` fromType (varType b)
-            `unionUniqSets` fromType t
-            `unionUniqSets` unionManyUniqSets (map goAlt alts)
-    go (Cast e _) = go e
-    go (Tick _ e) = go e
-    go (Type t) = fromType t
-    go (Coercion _) = emptyUniqSet
+    fromItem (Left v) = fromType (varType v)
+    fromItem (Right t) = fromType t
 
-    goAlt (ALT_CONSTR(_,bs,e)) =
-        unionManyUniqSets (map (fromType . varType) bs) `unionUniqSets` go e
+    goRhs b e
+        | csCold cs = emptyUniqSet
+        | otherwise =
+            let (bs, body) = collectBinders e
+            in unionManyUniqSets
+                (map fromItem
+                    (map Left (b : bs) ++ map snd (nonColdItems cs body)))
 
-    goBind (NonRec b e) = fromType (varType b) `unionUniqSets` go e
-    goBind (Rec bs) =
-        unionManyUniqSets
-            (map (\(b, e) -> fromType (varType b) `unionUniqSets` go e) bs)
+    goBind (NonRec b e) = goRhs b e
+    goBind (Rec bs) = unionManyUniqSets (map (uncurry goRhs) bs)
 
 -- | Build the "isInteresting" predicate over class 'Name's for a given
 -- 'InspectTypeClasses' directive.
@@ -803,8 +1062,17 @@ reportInspectedClasses dflags reportMode classAnns allBinds (NonRec b _) =
 
     go ispec = do
         isInteresting <- inspectClassPredicate ispec
-        let allClasses = concatMap
-                         (\(v, e) -> classTyConsInBind (NonRec v e))
+        -- With a Permit list, the classes in cold code are not reported.
+        let permit =
+                case ispec of
+                    PermitTypeClasses _ -> True
+                    ForbidTypeClasses _ -> False
+            hot = hotMembers allBinds b
+            loops = closureLoops allBinds b
+            coldState = memberColdState permit hot loops
+            allClasses = concatMap
+                         (\(v, e) ->
+                             classTyConsInBind (coldState v) (NonRec v e))
                          (binderClosure allBinds b)
             hits = filter (isInteresting . getName) allClasses
         warnStalePermitted ispec allClasses
@@ -1129,7 +1397,10 @@ fusionReport mesg reportMode runInspect opts guts = do
                                       inspectBoundaries || not (isBoundary ctx))
                         $ keepBoxedOnly
                         $ containsAnns dflags (isJust . lookupUFM anns)
-                              (boundaryEligibleBinder allBinds b b rhs) bind
+                              (boundaryEligibleBinder allBinds b b rhs)
+                              (const False)
+                              (coldStart False False False emptyVarSet)
+                              bind
 
             let getAlts x =
                     case x of
