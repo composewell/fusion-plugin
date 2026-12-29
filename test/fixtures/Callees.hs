@@ -4,6 +4,9 @@
 module Callees where
 
 import Data.IORef (IORef, readIORef)
+import Data.Word (Word8)
+import Foreign.Ptr (Ptr)
+import System.IO (Handle, hGetBufSome)
 
 import Fusion.Plugin.Types
 import Types
@@ -72,6 +75,22 @@ letBound :: Int -> Int
 letBound n =
     let m = Just (n * 2)
     in useMaybe2 m 1 + useMaybe2 m 2
+
+-- The code calls hGetBufSome1, which hGetBufSome renames with a cast.
+{-# ANN readHandle (PermitConstructions ['hGetBufSome]) #-}
+{-# ANN readHandle (PermitPatternMatches ['hGetBufSome]) #-}
+readHandle :: Handle -> Ptr Word8 -> Int -> IO Int
+readHandle h buf n = do
+    k <- hGetBufSome h buf (n + 1)
+    return (k + n)
+
+-- The same hits without the function in the Permit lists.
+{-# ANN readHandleForbidden (PermitConstructions []) #-}
+{-# ANN readHandleForbidden (PermitPatternMatches []) #-}
+readHandleForbidden :: Handle -> Ptr Word8 -> Int -> IO Int
+readHandleForbidden h buf n = do
+    k <- hGetBufSome h buf (n + 2)
+    return (k + n)
 
 -- Step has a Fuse annotation.
 {-# ANN fusibleCall (PermitConstructions ['useAny]) #-}

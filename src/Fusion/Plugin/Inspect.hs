@@ -30,6 +30,13 @@ import GHC.Utils.Panic (throwGhcExceptionIO, GhcException(ProgramError))
 import Panic (throwGhcExceptionIO, GhcException(ProgramError))
 #endif
 
+-- Functions that a permitted function renames
+#if MIN_VERSION_ghc(9,2,0)
+import GHC.Types.TyThing (lookupId)
+#elif MIN_VERSION_ghc(9,0,0)
+import GHC.Driver.Types (lookupId)
+#endif
+
 -- Cold code
 #if MIN_VERSION_ghc(9,6,0)
 import GHC.Core.Opt.Arity (exprIsDeadEnd)
@@ -490,17 +497,54 @@ isCallTo g n =
     occ = getOccString g
     stripped = stripGenerated occ
 
+-- | The function that a definition only renames, for example @hGetBufSome1@
+-- in @hGetBufSome = hGetBufSome1 `cast` co@. GHC defines an IO function in
+-- this way, and the callers call the renamed function.
+aliasOf :: CoreExpr -> Maybe Id
+aliasOf (Lam v e) | isTyVar v = aliasOf e
+aliasOf (Cast e _) = aliasOf e
+aliasOf (Tick _ e) = aliasOf e
+aliasOf (App e (Type _)) = aliasOf e
+aliasOf (Var v) | isCallHead v = Just v
+aliasOf _ = Nothing
+
+-- | The names that stand for a function in a Permit list: its own name, and
+-- the function that its definition renames (see 'aliasOf'). The definition of
+-- a function of the current module is its binding, that of an imported
+-- function is its unfolding. The arguments are the top-level bindings and the
+-- module of the current module.
+permittedNames
+    :: [(CoreBndr, CoreExpr)] -> Maybe Module -> Name -> CoreM [Name]
+permittedNames allBinds thisModule n =
+    case [e | (v, e) <- allBinds, getName v == n] of
+        e : _ -> return (n : aliasNames e)
+        []
+            | nameModule_maybe n == thisModule -> return [n]
+            | otherwise -> do
+                i <- lookupId n
+                return
+                    $ n : maybe [] aliasNames
+                            (maybeUnfoldingTemplate (realIdUnfolding i))
+
+    where
+
+    aliasNames = maybe [] (\g -> [getName g]) . aliasOf
+
 -- | The callee of a call boundary as shown in a report: a function that a
 -- Permit list can name, qualified with its module, without generated
 -- prefixes. Only such a function is shown. A binder that GHC generates has
 -- an internal name, which has no module. Such a binder is shown only if it is
 -- a worker or a specialization of a function of the current module, such as
--- @$wfoo@ for @foo@. Other generated binders, such as a floated @lvl@ or a
--- local function floated to the top level, cannot be named. The arguments are
--- the names of the external top-level binders and the module of the current
--- module.
-calleeDisplayName :: [String] -> Maybe Module -> Id -> Maybe String
-calleeDisplayName externalTop thisModule g
+-- @$wfoo@ for @foo@, or the function that such a function renames (see
+-- 'aliasOf'). Other generated binders, such as a floated @lvl@ or a local
+-- function floated to the top level, cannot be named. The arguments are the
+-- external top-level binders that rename a generated binder, the names of the
+-- external top-level binders and the module of the current module.
+calleeDisplayName
+    :: VarEnv Id -> [String] -> Maybe Module -> Id -> Maybe String
+calleeDisplayName renamedBy externalTop thisModule g
+    | Just v <- lookupVarEnv renamedBy g =
+        calleeDisplayName emptyVarEnv externalTop thisModule v
     | isExternalName name = Just (qualify (nameModule_maybe name))
     | stripped /= occ && stripped `elem` externalTop =
         Just (qualify thisModule)
@@ -1097,6 +1141,9 @@ reportInspected
     where
 
     go ni = do
+        functions <-
+            mapM (\n -> (,) n <$> permittedNames allBinds thisModule n)
+                (niFunctions ni)
         let isInteresting = niInteresting ni
             exclusion = niExclusion ni
             explicit = niExplicit ni
@@ -1138,11 +1185,11 @@ reportInspected
                 permit
                     && not (isFuseHit ctx)
                     && maybe False
-                        (\g -> any (isCallTo g) (niFunctions ni))
+                        (\g -> any (isCallTo g) (concatMap snd functions))
                         (contextCallee ctx)
             results =
                 filter (not . permittedCall) (filterExcluded exclusion allHits)
-        warnStalePermitted ni allHits
+        warnStalePermitted ni functions allHits
         if null results
         then return 0
         else do
@@ -1151,6 +1198,8 @@ reportInspected
                 ReportWarn -> terse ni results
                 _ -> detailed ni results
             return 1
+
+    thisModule = nameModule_maybe (getName b)
 
     -- Evaluated only with a Permit list.
     hot = hotMembers allBinds b
@@ -1161,7 +1210,7 @@ reportInspected
     -- predicate for these directives is @const True@, so 'allHits' holds
     -- every (allocating) type occurrence in the relevant position(s).
     -- A permitted function is stale if no hit is at a call to it.
-    warnStalePermitted ni allHits =
+    warnStalePermitted ni functions allHits =
         case niPermit ni of
             Nothing -> return ()
             Just (label, _) -> do
@@ -1170,9 +1219,12 @@ reportInspected
                     callees = mapMaybe (contextCallee . snd) hits
                     stale =
                         filter (`notElem` present) (niExplicit ni)
-                            ++ filter
-                                (\n -> not (any (`isCallTo` n) callees))
-                                (niFunctions ni)
+                            ++ [ n
+                               | (n, names) <- functions
+                               , not
+                                    (or [ isCallTo c m
+                                        | c <- callees, m <- names ])
+                               ]
                 unless (null stale) $
                     putMsgS $ "fusion-plugin: "
                             ++ binderDisplayName b
@@ -1208,9 +1260,16 @@ reportInspected
                 | (v, _) <- allBinds
                 , isExternalName (getName v)
                 ]
+            renamedBy =
+                mkVarEnv
+                    [ (g, v)
+                    | (v, e) <- allBinds
+                    , isExternalName (getName v)
+                    , Just g <- [aliasOf e]
+                    , not (isExternalName (getName g))
+                    ]
             calleeOf =
-                (>>= calleeDisplayName externalTop
-                        (nameModule_maybe (getName b)))
+                (>>= calleeDisplayName renamedBy externalTop thisModule)
                     . contextCallee . snd
             names hits =
                 "[" ++ DL.intercalate ", "

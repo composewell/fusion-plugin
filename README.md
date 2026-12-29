@@ -228,7 +228,11 @@ a single quote, in a `Permit...` list:
 A function in the list allows the constructions passed to the function,
 directly or as fields of a constructor, and the matches on its result,
 including the fields of the result. A worker or a specialization of the
-function, such as `$whGetBuf`, counts as the function. The other code of
+function, such as `$whGetBuf`, counts as the function. GHC defines many IO
+functions as a cast of a generated function, for example `hGetBufSome` as a
+cast of `hGetBufSome1`, and the callers call the generated function. Naming
+`'hGetBufSome` also allows the calls to `hGetBufSome1`, and the report
+shows the generated name. The other code of
 the binding is inspected as before, so `''FlattenState` is a type that
 does not fuse, and `'hGetBuf` is a call that is not inlined.
 

@@ -184,9 +184,15 @@ tests root =
             ++ maybeType ++ ", " ++ intType ++ "]"
             ++ readMutVar
         , "ioCallPermitted: " ++ patternMatches [intType] ++ readMutVar
+        , "readHandleForbidden: found forbidden constructions at the calls"
+            ++ " to " ++ hGetBufSome1 ++ ": [" ++ intType ++ "]"
+        , "readHandleForbidden: found forbidden pattern matches at the calls"
+            ++ " to " ++ hGetBufSome1 ++ ": [" ++ intType ++ "]"
         , "staleFunction: redundant PermitConstructions entries (safe to"
             ++ " remove): [Callees.useAny]"
         ]
+
+    hGetBufSome1 = "GHC.Internal.IO.Handle.Text.hGetBufSome1"
 
     readMutVar =
         "; at the calls to " ++ primModule ++ ".readMutVar#: [" ++ intType
