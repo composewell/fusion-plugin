@@ -233,19 +233,17 @@ tests root =
             ++ " ZeroCost.getBool: [" ++ boolType ++ "]"
         , "coldError: found forbidden constructions at the calls to"
             ++ " ZeroCost.useMaybe: [" ++ maybeType ++ "]"
-        , "hotStack: "
-            ++ constructions ([srcLoc, callStack] ++ hotStackInt)
-            ++ ipAt "ZeroCost.withStack"
         , "hotStack: found forbidden type classes [" ++ ipClass ++ "]"
         , "caught: "
-            ++ constructions
-                [eitherType, errorCall, intType, srcLoc, callStack]
+            ++ constructions [eitherType, intType]
             ++ ipAt "GHC.Internal.IO.throwIO"
-        , "lambdaArg: " ++ constructions [intType, srcLoc, callStack]
+        , "lambdaArg: " ++ constructions [intType]
             ++ ipAt "GHC.Internal.Err.error"
+        , "cafJust: " ++ constructions [intType]
         , "noExit: found forbidden constructions at the calls to "
             ++ primModule ++ ".writeMutVar#: [" ++ intType ++ "]"
         ]
+            ++ ipCalls "hotStack" "ZeroCost.withStack"
 
     dataFamily =
         [ "familyCons: found forbidden constructions at the calls to"
@@ -279,10 +277,9 @@ tests root =
         ]
 
     joinParam =
-        [ "escaped: " ++ constructions [srcLoc, callStack]
-            ++ ipAt "GHC.Internal.Err.error"
-        , "escaped: found forbidden type classes [" ++ ipClass ++ "]"
+        [ "escaped: found forbidden type classes [" ++ ipClass ++ "]"
         ]
+            ++ ipCalls "escaped" "GHC.Internal.Err.error"
 
     boundary =
         [ "lastOf: " ++ constructions [intType]
@@ -338,7 +335,7 @@ tests root =
     -- The names of the types depend on the version of GHC. The modules of
     -- base that define them moved to ghc-internal in GHC 9.10, and those of
     -- ghc-prim in GHC 9.14. GHC 9.14 also constructs the IP dictionary that
-    -- it passes to a function, and the SrcLoc fields are no longer boxed Ints.
+    -- it passes to a function.
 #if __GLASGOW_HASKELL__ >= 914
     intType = "GHC.Internal.Types.Int"
     charType = "GHC.Internal.Types.Char"
@@ -347,7 +344,10 @@ tests root =
     ipClass = "GHC.Internal.Classes.IP"
     primModule = "GHC.Internal.Prim"
     ipAt f = "; at the calls to " ++ f ++ ": [" ++ ipClass ++ "]"
-    hotStackInt = []
+    ipCalls name f =
+        [ name ++ ": found forbidden constructions at the calls to " ++ f
+            ++ ": [" ++ ipClass ++ "]"
+        ]
 #else
     intType = "GHC.Types.Int"
     charType = "GHC.Types.Char"
@@ -356,22 +356,16 @@ tests root =
     ipClass = "GHC.Classes.IP"
     primModule = "GHC.Prim"
     ipAt _ = ""
-    hotStackInt = [intType]
+    ipCalls _ _ = []
 #endif
 #if __GLASGOW_HASKELL__ >= 910
     maybeType = "GHC.Internal.Maybe.Maybe"
     showClass = "GHC.Internal.Show.Show"
     eitherType = "GHC.Internal.Data.Either.Either"
-    errorCall = "GHC.Internal.Exception.ErrorCall"
-    srcLoc = "GHC.Internal.Stack.Types.SrcLoc"
-    callStack = "GHC.Internal.Stack.Types.CallStack"
 #else
     maybeType = "GHC.Maybe.Maybe"
     showClass = "GHC.Show.Show"
     eitherType = "Data.Either.Either"
-    errorCall = "GHC.Exception.ErrorCall"
-    srcLoc = "GHC.Stack.Types.SrcLoc"
-    callStack = "GHC.Stack.Types.CallStack"
 #endif
 
     consumedVar =

@@ -1071,6 +1071,38 @@ isNullaryConstruction (Constr _ _ con) =
         Nothing -> False
 isNullaryConstruction _ = False
 
+-- | True if an expression is a saturated data constructor application whose
+-- arguments are variables, literals, types, coercions or such applications,
+-- under any type lambdas, casts and ticks.
+isStaticConApp :: CoreExpr -> Bool
+isStaticConApp e0 =
+    case collectArgs (stripCastsTicks (snd (collectTyBinders e0))) of
+        (Var v, args)
+            | Just dcon <- isDataConWorkId_maybe v
+            , length (filter isValArg args) == dataConRepArity dcon ->
+                all staticArg args
+        _ -> False
+
+    where
+
+    staticArg a =
+        case stripCastsTicks a of
+            Var _ -> True
+            Lit _ -> True
+            Type _ -> True
+            Coercion _ -> True
+            a1 -> isStaticConApp a1
+
+-- | True for a construction in a top-level binding whose RHS is a static
+-- constructor application (see 'isStaticConApp'), such as @lvl = Right ()@
+-- or a call stack, @lvl = PushCallStack name loc EmptyCallStack@. Its free
+-- variables are top-level bindings, so GHC allocates it statically, once
+-- for the program, and a reference to it does not allocate. The RHS has no
+-- other code, so every construction in it is static.
+isStaticConstruction :: ([CoreBind], Context) -> Bool
+isStaticConstruction ([NonRec _ rhs], Constr _ _ _) = isStaticConApp rhs
+isStaticConstruction _ = False
+
 -- | True for a hit on @UnsafeEquality@. CorePrep removes the matches on
 -- @unsafeEqualityProof@, so no code remains for them.
 isUnsafeEqualityHit :: Context -> Bool
@@ -1449,9 +1481,11 @@ reportInspected
             isFuseHit ctx =
                 maybe False (isJust . lookupUFM anns) (contextTyConName ctx)
             dropZeroCost ctx = permit && not (isFuseHit ctx)
-            isZeroCost ctx =
+            isZeroCost hit@(_, ctx) =
                 dropZeroCost ctx
-                    && (isNullaryConstruction ctx || isUnsafeEqualityHit ctx)
+                    && (isNullaryConstruction ctx
+                            || isStaticConstruction hit
+                            || isUnsafeEqualityHit ctx)
             -- The hits to report. The hits in cold code are left out if
             -- 'cold' is 'True', the other hits that cost nothing at run time
             -- if 'zeroCost' is 'True', and the hits at the boundary of the
@@ -1459,7 +1493,7 @@ reportInspected
             -- redundant entries uses the hits that are not left out.
             hitsWith cold zeroCost boundary =
                 filter (inPosition . snd)
-                    $ filter (\(_, ctx) -> not (zeroCost && isZeroCost ctx))
+                    $ filter (\hit -> not (zeroCost && isZeroCost hit))
                     $ filter keep
                     $ filter (\(_, ctx) ->
                                   not (boundary && isLeftOutBoundary ctx))
@@ -1549,13 +1583,14 @@ reportInspected
     -- listed with the reason that each is left out.
     explainStale everyHit n =
         let ofType = filter ((== Just n) . contextTyConName . snd) everyHit
-            reason ctx
+            reason hit@(_, ctx)
                 | isLeftOutBoundary ctx = "at the boundary of the binding"
                 | isUnsafeEqualityHit ctx = "UnsafeEquality"
                 | isNullaryConstruction ctx = "nullary construction"
+                | isStaticConstruction hit = "static closure"
                 | otherwise = "in cold code"
-            showHit (bs, ctx) =
-                "    " ++ reason ctx ++ ": "
+            showHit hit@(bs, ctx) =
+                "    " ++ reason hit ++ ": "
                     ++ case ctx of
                         CaseAlt _ _ alt ->
                             showDetailsScrutinize dflags reportMode
