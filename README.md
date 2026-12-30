@@ -297,7 +297,9 @@ no entries in the permitted list:
   inside a lambda, inside an argument of a call, or inside a let binding
   that is not a join point is not cold, because a `catch` may return from
   it. The plugin cannot see whether the function that receives such code
-  catches the exception. A loop without an exit is not cold either.
+  catches the exception. However, an action passed to a join point that
+  only calls it, such as the loop of a fold over a handle, is part of the
+  binding, so its throw is cold. A loop without an exit is not cold either.
 * A construction of a constructor without fields, such as `True`, `()` or
   `Nothing`. It does not allocate. A pattern match on such a type is still
   reported.
