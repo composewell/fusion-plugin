@@ -312,12 +312,16 @@ A `Fuse` annotated type is reported even in these cases, and a
 Because of these rules, an entry can be redundant although its type occurs
 in the Core. With `verbose=2` and above, the plugin says why each redundant
 entry is redundant. Either the type does not occur in the Core, or it
-occurs only in hits that cost nothing at run time. In the second case, the
-plugin lists these hits with the reason that each is not reported:
+occurs only in hits that the plugin does not report. These are the hits
+that cost nothing at run time, and the matches on the arguments and the
+constructions of the result of the binding itself, which are reported only
+with `inspect-boundaries`. In the second case, the plugin lists these hits
+with the reason that each is not reported:
 ```
-fusion-plugin: f: GHC.Internal.Maybe.Maybe occurs only in hits that cost nothing at run time:
+fusion-plugin: f: GHC.Internal.Maybe.Maybe occurs only in hits that are not reported:
     nullary construction: lvl_s3gX: Nothing :: GHC.Internal.Maybe.Maybe
     in cold code: $wlvl_s3iC: Just :: GHC.Internal.Maybe.Maybe
+    at the boundary of the binding: $wf_s3lj: Just :: GHC.Internal.Maybe.Maybe
 ```
 For a redundant type class, the plugin says whether it occurs in cold code.
 

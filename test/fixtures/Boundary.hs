@@ -31,3 +31,9 @@ lastOf n = go 0 0
     go !i !x
         | i > n = if i == 0 then Nothing else Just x
         | otherwise = go (i + 1) (x + i)
+
+-- The permitted types occur only in the result, so they are redundant.
+{-# ANN staleResult (PermitConstructions [''Maybe, ''Int]) #-}
+{-# NOINLINE staleResult #-}
+staleResult :: Int -> Maybe Int
+staleResult n = Just (n * 2)
