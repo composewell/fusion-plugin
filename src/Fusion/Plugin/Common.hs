@@ -25,6 +25,7 @@ module Fusion.Plugin.Common
 
     -- * Context / annotation traversal
     , altsContainsAnn
+    , familyTyCon
     , getNonRecBinder
     , constrTyCon
 
@@ -114,6 +115,12 @@ import qualified GHC.Plugins as GhcPlugins
 import GhcPlugins
 #endif
 
+#if MIN_VERSION_ghc(9,0,0) && !MIN_VERSION_ghc(9,2,0)
+import GHC.Utils.Panic (throwGhcExceptionIO, GhcException(ProgramError))
+#elif !MIN_VERSION_ghc(9,0,0)
+import Panic (throwGhcExceptionIO, GhcException(ProgramError))
+#endif
+
 import Fusion.Plugin.Types
 
 -- GHC-9.6 renamed 'PrintUnqualified' to 'NamePprCtx'.
@@ -189,23 +196,34 @@ data Options = Options
     , optionsFuseIgnore :: Bool
     } deriving Show
 
+-- | The type constructor that a hit reports: the data family for the
+-- constructor of a data family instance, whose own type constructor is a
+-- generated representation type, otherwise the type constructor itself.
+familyTyCon :: TyCon -> TyCon
+familyTyCon tc = maybe tc fst (tyConFamInst_maybe tc)
+
 -- Checks whether a case alternative contains a type for which the given
 -- predicate is true. Only checks the first typed element in the list, so
--- only pass alternatives from one case expression.
+-- only pass alternatives from one case expression. The first argument maps
+-- the type constructor of a data constructor to the one that the predicate
+-- is applied to.
 altsContainsAnn ::
-    DynFlags -> (Name -> Bool) -> [Alt CoreBndr] -> Maybe (Alt CoreBndr)
-altsContainsAnn _ _ [] = Nothing
-altsContainsAnn _ _ ((ALT_CONSTR(DEFAULT,_,_)):[]) =
+    (TyCon -> TyCon) -> DynFlags -> (Name -> Bool) -> [Alt CoreBndr]
+    -> Maybe (Alt CoreBndr)
+altsContainsAnn _ _ _ [] = Nothing
+altsContainsAnn _ _ _ ((ALT_CONSTR(DEFAULT,_,_)):[]) =
     debug 2 "Case trivial default" Nothing
-altsContainsAnn dflags isInteresting (bndr@(ALT_CONSTR(DataAlt dcon,_,_)):_) =
-    let name = getName $ dataConTyCon dcon
+altsContainsAnn
+        mapTyCon dflags isInteresting (bndr@(ALT_CONSTR(DataAlt dcon,_,_)):_) =
+    let name = getName $ mapTyCon $ dataConTyCon dcon
         mesg = "Case DataAlt type " ++ showWithUnique dflags name
     in if isInteresting name
        then debug 2 (mesg ++ " annotated") (Just bndr)
        else debug 2 (mesg ++ " not annotated") Nothing
-altsContainsAnn dflags isInteresting ((ALT_CONSTR(DEFAULT,_,_)):alts) =
-    altsContainsAnn dflags isInteresting alts
-altsContainsAnn _ _ ((ALT_CONSTR(LitAlt _,_,_)):_) =
+altsContainsAnn
+        mapTyCon dflags isInteresting ((ALT_CONSTR(DEFAULT,_,_)):alts) =
+    altsContainsAnn mapTyCon dflags isInteresting alts
+altsContainsAnn _ _ _ ((ALT_CONSTR(LitAlt _,_,_)):_) =
     debug 2 "Case LitAlt" Nothing
 
 -- | Resolve the 'TyCon' a 'Constr' hit represents. When the 'Id' is itself a
@@ -215,12 +233,15 @@ altsContainsAnn _ _ ((ALT_CONSTR(LitAlt _,_,_)):_) =
 -- nullary constructor's is forall-quantified (e.g. @[] :: forall a. [a]@),
 -- so neither is itself the constructed type that 'tyConAppTyConPicky_maybe'
 -- can see. Falls back to the 'Id's own type for a bare boxed-use hit that is
--- not itself a constructor (e.g. a local binder of the annotated type).
+-- not itself a constructor (e.g. a local binder of the annotated type). The
+-- constructor of a data family instance resolves to the family (see
+-- 'familyTyCon').
 constrTyCon :: Id -> Maybe TyCon
 constrTyCon con =
-    case isDataConId_maybe con of
-        Just dcon -> Just (dataConTyCon dcon)
-        Nothing -> tyConAppTyConPicky_maybe (varType con)
+    familyTyCon <$>
+        case isDataConId_maybe con of
+            Just dcon -> Just (dataConTyCon dcon)
+            Nothing -> tyConAppTyConPicky_maybe (varType con)
 
 -- | Like GHC 'getAnnotations' but keyed by 'OccName' string instead of by
 -- 'Name' (i.e. by 'Unique'). 'getAnnotations' folds annotations into a
@@ -233,17 +254,34 @@ constrTyCon con =
 -- At most one annotation of this type is permitted per binding: a binding
 -- carrying more than one is a compile error (the @annName@ argument names the
 -- annotation type in that message).
+--
+-- The annotations read here belong on bindings. An annotation of this type on
+-- the module, on a type or on a data constructor is a compile error, because
+-- the plugin would otherwise ignore it or report that it matched no binding.
 getAnnotationsByStableName
     :: Data a => String -> ([Word8] -> a) -> ModGuts -> CoreM (Map.Map String a)
-getAnnotationsByStableName annName deserialize guts =
-    Map.traverseWithKey single
-        (Map.fromListWith (++) (mapMaybe annPair (mg_anns guts)))
+getAnnotationsByStableName annName deserialize guts = do
+    pairs <- catMaybes <$> mapM annPair (mg_anns guts)
+    Map.traverseWithKey single (Map.fromListWith (++) pairs)
 
     where
 
-    annPair (Annotation (NamedTarget name) payload) =
-        (\v -> (getOccString name, [v])) <$> fromSerialized deserialize payload
-    annPair _ = Nothing
+    annPair (Annotation target payload) =
+        case fromSerialized deserialize payload of
+            Nothing -> return Nothing
+            Just v ->
+                case target of
+                    NamedTarget name
+                        | isVarName name ->
+                            return (Just (getOccString name, [v]))
+                        | otherwise ->
+                            misplaced ("'" ++ getOccString name ++ "'")
+                    ModuleTarget _ -> misplaced "the module"
+
+    misplaced what =
+        liftIO $ throwGhcExceptionIO $ ProgramError $
+            "fusion-plugin: a " ++ annName ++ " annotation is on " ++ what
+                ++ ", which is not a binding; put it on a top-level binding."
 
     single _ [v] = return v
     single name _ =
@@ -252,9 +290,22 @@ getAnnotationsByStableName annName deserialize guts =
               ++ " annotation; at most one " ++ annName
               ++ " annotation is allowed per binding."
 
--- | Resolve a list of Template Haskell 'TH.Name's to GHC 'Name's.
+-- | Resolve a list of Template Haskell 'TH.Name's to GHC 'Name's. Throw an
+-- exception if a name cannot be resolved, because dropping it would remove
+-- an entry from a list without any message.
 resolveTHNames :: [TH.Name] -> CoreM [Name]
-resolveTHNames = fmap catMaybes . mapM thNameToGhcName
+resolveTHNames = mapM resolve
+
+    where
+
+    resolve n = do
+        r <- thNameToGhcName n
+        case r of
+            Just name -> return name
+            Nothing ->
+                liftIO $ throwGhcExceptionIO $ ProgramError $
+                    "fusion-plugin: cannot resolve the name " ++ show n
+                        ++ " of an annotation."
 
 -------------------------------------------------------------------------------
 -- Core-to-core pass to mark interesting binders to be always inlined
