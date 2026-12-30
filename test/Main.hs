@@ -143,6 +143,17 @@ tests root =
       , expectFailure "ForbidConstructions lists function(s)"
             <$> run "BadFunction" []
       )
+    , ( "A type that is not a class in a type class list is an error"
+      , expectFailure "PermitTypeClasses lists type(s) that are not classes"
+            <$> run "BadClass" []
+      )
+    , ( "A local type that is not a class in a type class list is an error"
+      , expectFailure "ForbidTypeClasses lists type(s) that are not classes"
+            <$> run "BadLocalClass" []
+      )
+    , ( "A local class in a type class list is accepted"
+      , expectMessages [] <$> run "LocalClass" ["werror"]
+      )
     ]
 
     where

@@ -242,7 +242,8 @@ fusion fails.
 
 A data constructor name, such as `'I#`, in any list is an error; list the
 type, such as `''Int`, instead. A function name is an error in a
-`Forbid...` list and in a type class list. Such a name would match
+`Forbid...` list and in a type class list, and so is a type that is not
+a class in a type class list. Such a name would match
 nothing, so the list would not forbid or permit what it appears to.
 
 The report lists the hits at the calls to each function that a `Permit...`

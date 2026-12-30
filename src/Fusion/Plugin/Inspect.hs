@@ -8,7 +8,7 @@ where
 #include "Fusion/Plugin/Common.h"
 
 #if MIN_VERSION_ghc(8,6,0)
-import Control.Monad (when, unless)
+import Control.Monad (filterM, when, unless)
 import Data.Maybe (isJust, mapMaybe)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>), takeDirectory)
@@ -32,9 +32,9 @@ import Panic (throwGhcExceptionIO, GhcException(ProgramError))
 
 -- Functions that a permitted function renames
 #if MIN_VERSION_ghc(9,2,0)
-import GHC.Types.TyThing (lookupId)
+import GHC.Types.TyThing (TyThing(ATyCon), lookupId, lookupThing)
 #elif MIN_VERSION_ghc(9,0,0)
-import GHC.Driver.Types (lookupId)
+import GHC.Driver.Types (TyThing(ATyCon), lookupId, lookupThing)
 #endif
 
 -- Cold code
@@ -985,6 +985,32 @@ checkNames bndrName label acceptFunctions names = do
                 ++ DL.intercalate ", " (map qualifiedName bad)
                 ++ "]; " ++ hint
 
+-- | 'checkNames' for a type class list, and also throw an exception if the
+-- list names a type that is not a class, which would match nothing. The
+-- plugin looks up an imported name in the interfaces, and a name of the
+-- current module in its type constructors, which are the first argument.
+checkClassNames :: [TyCon] -> String -> String -> [Name] -> CoreM ()
+checkClassNames localTyCons bndrName label names = do
+    checkNames bndrName label False names
+    thisModule <- getModule
+    let isLocalClass n =
+            any (\tc -> getName tc == n && isClassTyCon tc) localTyCons
+        (local, imported) = DL.partition (nameIsLocalOrFrom thisModule) names
+    importedNotClasses <-
+        filterM (fmap (not . isClass) . lookupThing) imported
+    let notClasses = filter (not . isLocalClass) local ++ importedNotClasses
+    unless (null notClasses) $
+        liftIO $ throwGhcExceptionIO $ ProgramError $
+            "fusion-plugin: " ++ bndrName ++ ": " ++ label
+                ++ " lists type(s) that are not classes ["
+                ++ DL.intercalate ", " (map qualifiedName notClasses)
+                ++ "]; list a class, for example ''Num."
+
+    where
+
+    isClass (ATyCon tc) = isClassTyCon tc
+    isClass _ = False
+
 -- | Split the names of a Permit list into types and functions, after
 -- 'checkNames'.
 splitPermitted :: String -> String -> [Name] -> CoreM ([Name], [Name])
@@ -1363,14 +1389,15 @@ classTyConsInBind cs bind =
 
 -- | Build the "isInteresting" predicate over class 'Name's for a given
 -- 'InspectTypeClasses' directive.
-inspectClassPredicate :: String -> InspectTypeClasses -> CoreM (Name -> Bool)
-inspectClassPredicate bndrName (ForbidTypeClasses thNames) = do
+inspectClassPredicate
+    :: [TyCon] -> String -> InspectTypeClasses -> CoreM (Name -> Bool)
+inspectClassPredicate localTyCons bndrName (ForbidTypeClasses thNames) = do
     names <- resolveTHNames thNames
-    checkNames bndrName "ForbidTypeClasses" False names
+    checkClassNames localTyCons bndrName "ForbidTypeClasses" names
     return (\n -> n `elem` names)
-inspectClassPredicate bndrName (PermitTypeClasses thAllow) = do
+inspectClassPredicate localTyCons bndrName (PermitTypeClasses thAllow) = do
     allowed <- resolveTHNames thAllow
-    checkNames bndrName "PermitTypeClasses" False allowed
+    checkClassNames localTyCons bndrName "PermitTypeClasses" allowed
     return (\n -> n `notElem` allowed)
 
 -- | If the given top level bind's own binder carries an 'InspectTypeClasses'
@@ -1381,11 +1408,13 @@ inspectClassPredicate bndrName (PermitTypeClasses thAllow) = do
 reportInspectedClasses
     :: DynFlags
     -> ReportMode
+    -> [TyCon]
     -> INSPECT_CLASSES_FM
     -> [(CoreBndr, CoreExpr)]
     -> CoreBind
     -> CoreM Int
-reportInspectedClasses dflags reportMode classAnns allBinds (NonRec b _) =
+reportInspectedClasses
+        dflags reportMode localTyCons classAnns allBinds (NonRec b _) =
     case lookupBinderAnn b classAnns of
         Just ispec | not (subsumedBySameName allBinds b) -> go ispec
         _ -> return 0
@@ -1393,7 +1422,8 @@ reportInspectedClasses dflags reportMode classAnns allBinds (NonRec b _) =
     where
 
     go ispec = do
-        isInteresting <- inspectClassPredicate (binderDisplayName b) ispec
+        isInteresting <-
+            inspectClassPredicate localTyCons (binderDisplayName b) ispec
         -- With a Permit list, the classes in cold code are not reported.
         let permit =
                 case ispec of
@@ -1440,7 +1470,7 @@ reportInspectedClasses dflags reportMode classAnns allBinds (NonRec b _) =
                     ++ ": redundant PermitTypeClasses entries (safe to remove): ["
                     ++ DL.intercalate ", " (map qualifiedName stale) ++ "]"
     warnStalePermitted _ _ = return ()
-reportInspectedClasses _ _ _ _ (Rec _) =
+reportInspectedClasses _ _ _ _ _ (Rec _) =
     error "reportInspectedClasses: expecting only NonRec binders"
 
 -------------------------------------------------------------------------------
@@ -1695,7 +1725,7 @@ fusionReport mesg reportMode runInspect opts guts = do
               else return (0, False)
         n2 <- if runInspect
               then reportInspectedClasses
-                       dflags reportMode classAnns allBinds bind
+                       dflags reportMode (mg_tcs guts) classAnns allBinds bind
               else return 0
         n3 <- if runInspect
               then reportCoreSize reportMode sizeAnns allBinds bind
