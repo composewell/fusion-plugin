@@ -197,6 +197,12 @@ tests root =
     , ( "An action that a join point only calls is not deferred"
       , expectMessages joinParam <$> run "JoinParam" []
       )
+    , ( "The result of a binding is not reported"
+      , expectMessages boundary <$> run "Boundary" []
+      )
+    , ( "The result of a binding is reported with inspect-boundaries"
+      , expectMessages boundaryAll <$> run "Boundary" ["inspect-boundaries"]
+      )
     ]
 
     where
@@ -273,6 +279,14 @@ tests root =
         [ "escaped: " ++ constructions [srcLoc, callStack]
             ++ ipAt "GHC.Internal.Err.error"
         , "escaped: found forbidden type classes [" ++ ipClass ++ "]"
+        ]
+
+    boundary = ["lastOf: " ++ constructions [intType]]
+
+    boundaryAll =
+        [ "wrap: " ++ constructions [intType, maybeType]
+        , "wrapIO: " ++ constructions [intType, maybeType]
+        , "lastOf: " ++ constructions [intType, maybeType]
         ]
 
     callees =
