@@ -194,6 +194,9 @@ tests root =
     , ( "A type synonym in Core matches the type that it stands for"
       , expectMessages synonym <$> run "Synonym" []
       )
+    , ( "An action that a join point only calls is not deferred"
+      , expectMessages joinParam <$> run "JoinParam" []
+      )
     ]
 
     where
@@ -264,6 +267,12 @@ tests root =
     synonym =
         [ "forceAlias: found forbidden pattern matches at the calls to"
             ++ " Synonym.alias: [Synonym.T]"
+        ]
+
+    joinParam =
+        [ "escaped: " ++ constructions [srcLoc, callStack]
+            ++ ipAt "GHC.Internal.Err.error"
+        , "escaped: found forbidden type classes [" ++ ipClass ++ "]"
         ]
 
     callees =

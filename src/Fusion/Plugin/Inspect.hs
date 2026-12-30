@@ -206,6 +206,142 @@ exprIsDeadEnd :: CoreExpr -> Bool
 exprIsDeadEnd = exprIsBottom
 #endif
 
+-------------------------------------------------------------------------------
+-- Join point parameters that are only called
+-------------------------------------------------------------------------------
+
+-- | Remove the casts and ticks around an expression.
+stripCastsTicks :: CoreExpr -> CoreExpr
+stripCastsTicks (Cast e _) = stripCastsTicks e
+stripCastsTicks (Tick _ e) = stripCastsTicks e
+stripCastsTicks e = e
+
+-- | Remove the casts, ticks and lambdas around an expression.
+stripLams :: CoreExpr -> CoreExpr
+stripLams (Lam _ e) = stripLams e
+stripLams (Cast e _) = stripLams e
+stripLams (Tick _ e) = stripLams e
+stripLams e = e
+
+-- | Like 'collectArgs', but also through the casts and ticks around the head
+-- of a call, as in @(f x `cast` co) s@.
+collectCallArgs :: CoreExpr -> (CoreExpr, [CoreExpr])
+collectCallArgs = go []
+
+    where
+
+    go args (App f a) = go (a : args) f
+    go args (Cast e _) = go args e
+    go args (Tick _ e) = go args e
+    go args e = (e, args)
+
+-- | For each argument of a call with the given head, whether the argument is
+-- passed to a join point parameter that is only called. The first argument
+-- is the result of 'calledJoinParams'.
+calledArgs :: VarEnv [Bool] -> CoreExpr -> [Bool]
+calledArgs env fun =
+    case fun of
+        Var j | Just flags <- lookupVarEnv env j -> flags ++ repeat False
+        _ -> repeat False
+
+-- | The join points in an expression and their parameters, type parameters
+-- included.
+joinParams :: CoreExpr -> [(Id, [Var])]
+joinParams = go
+
+    where
+
+    go (Let b e) = concatMap goBind (flattenBinds [b]) ++ go e
+    go (App f a) = go f ++ go a
+    go (Lam _ e) = go e
+    go (Case e _ _ alts) =
+        go e ++ concatMap (\(ALT_CONSTR(_,_,rhs)) -> go rhs) alts
+    go (Cast e _) = go e
+    go (Tick _ e) = go e
+    go _ = []
+
+    goBind (b, rhs)
+        | isJoinId b =
+            let (ps, body) = collectNBinders (idJoinArity b) rhs
+            in (b, ps) : go body
+        | otherwise = go rhs
+
+-- | The given variables whose value may escape in an expression, assuming
+-- that the join point parameters that the first argument marks as only
+-- called are only called. A variable does not escape at a saturated call of
+-- it outside deferred code (see 'csDeferred'), and where it is passed as an
+-- argument of a jump to a parameter that is only called. The call is
+-- saturated if its type is not a function type. Any other occurrence lets
+-- the value escape, for example to a function that may call it inside
+-- @catch#@, or as the result.
+escapingVars :: VarEnv [Bool] -> VarSet -> CoreExpr -> VarSet
+escapingVars env cands = go False
+
+    where
+
+    var v
+        | v `elemVarSet` cands = unitVarSet v
+        | otherwise = emptyVarSet
+
+    partial t = isFunTy t || isForAllTy t
+
+    go _ (Var v) = var v
+    go d e@(App _ _) =
+        let (fun, args) = collectCallArgs e
+            headVars =
+                case fun of
+                    Var v
+                        | d || partial (exprType e) -> var v
+                        | otherwise -> emptyVarSet
+                    _ -> go d fun
+        in unionVarSets
+            (headVars : zipWith (goArg d) (calledArgs env fun) args)
+    go d (Lam b e) = go (d || isId b) e
+    go d (Let b e) = unionVarSets (go d e : map (goBind d) (flattenBinds [b]))
+    go d (Case e _ _ alts) =
+        unionVarSets (go d e : [go d rhs | ALT_CONSTR(_,_,rhs) <- alts])
+    go d (Cast e _) = go d e
+    go d (Tick _ e) = go d e
+    go _ _ = emptyVarSet
+
+    goBind d (b, rhs)
+        | isJoinId b = go d (snd (collectNBinders (idJoinArity b) rhs))
+        | otherwise = go True rhs
+
+    -- The body of a lambda passed to a parameter that is only called runs
+    -- where the parameter is called.
+    goArg d called a
+        | called && not d =
+            case stripCastsTicks a of
+                Var _ -> emptyVarSet
+                _ -> go False (stripLams a)
+        | otherwise = go True a
+
+-- | For each join point in an expression, whether each of its parameters is
+-- only called (see 'escapingVars'). A join point is a part of the binding in
+-- which it is defined, so a parameter that is only called runs at the call,
+-- where no function can catch its exception. A parameter passed in a jump to
+-- a parameter that is only called, as in a loop, is also only called. The
+-- result is the greatest set of parameters with this property.
+calledJoinParams :: CoreExpr -> VarEnv [Bool]
+calledJoinParams expr
+    | null joins = emptyVarEnv
+    | otherwise = loop emptyVarSet
+
+    where
+
+    joins = joinParams expr
+    cands = mkVarSet (concatMap snd joins)
+
+    envOf esc =
+        mkVarEnv [(j, map (not . (`elemVarSet` esc)) ps) | (j, ps) <- joins]
+
+    loop esc =
+        let esc1 = esc `unionVarSet` escapingVars (envOf esc) cands expr
+        in if sizeVarSet esc1 == sizeVarSet esc
+           then envOf esc
+           else loop esc1
+
 -- | The state of a traversal that finds cold code. Cold code runs at most
 -- once before the computation ends, for example a call to 'error', so its
 -- cost does not grow with the number of elements. With a @Permit...@
@@ -225,7 +361,12 @@ data ColdState = ColdState
     -- element. This is the case for an argument of a call, the body of a
     -- value lambda, and the RHS of a let binding that is not a join point.
     -- The function that receives it may catch the exception, as @catch#@
-    -- does with its action, so it is never cold.
+    -- does with its action, so it is never cold. However, an argument of a
+    -- jump to a join point parameter that is only called is not deferred,
+    -- and neither is the body of a lambda there (see 'csCalled').
+    , csCalled :: VarEnv [Bool]
+    -- ^ For each join point, whether each of its parameters is only called
+    -- (see 'calledJoinParams').
     , csLoops :: VarSet
     -- ^ The recursive binders in scope. A loop without an exit is a dead
     -- end, but it is the hot path, so an expression that refers to one of
@@ -239,8 +380,16 @@ coldStart active cold deferred loops =
         { csActive = active
         , csCold = cold
         , csDeferred = deferred
+        , csCalled = emptyVarEnv
         , csLoops = loops
         }
+
+-- | The state for the whole body of a binding, with the join point parameters
+-- in it that are only called.
+coldBody :: ColdState -> CoreExpr -> ColdState
+coldBody cs e
+    | csActive cs = cs { csCalled = calledJoinParams e }
+    | otherwise = cs
 
 -- | True if the expression contains a recursive binding, which may be a loop
 -- without an exit.
@@ -280,7 +429,7 @@ coldLoops vs cs = cs { csLoops = extendVarSetList (csLoops cs) vs }
 -- an expression outside cold code. The 'Bool' is 'True' for an item in
 -- deferred code (see 'csDeferred').
 nonColdItems :: ColdState -> CoreExpr -> [(Bool, Either Var Type)]
-nonColdItems = go
+nonColdItems cs0 e0 = go (coldBody cs0 e0) e0
 
     where
 
@@ -294,7 +443,8 @@ nonColdItems = go
     goE _ (Lit _) = []
     goE cs e@(App _ _) =
         let (fun, args) = collectArgs e
-        in go cs fun ++ concatMap (go (coldDefer cs)) args
+        in go cs fun
+            ++ concat (zipWith (goArg cs) (calledArgs (csCalled cs) fun) args)
     goE cs (Lam b e) =
         item cs (Left b) : go (if isId b then coldDefer cs else cs) e
     goE cs (Let b e) =
@@ -313,6 +463,17 @@ nonColdItems = go
     goE _ (Coercion _) = []
 
     goAlt cs (ALT_CONSTR(_,bs,e)) = map (item cs . Left) bs ++ go cs e
+
+    goArg cs called a
+        | called = goCalled cs a
+        | otherwise = go (coldDefer cs) a
+
+    -- An argument passed to a join point parameter that is only called
+    -- (see 'csCalled').
+    goCalled cs (Lam b e) = item cs (Left b) : goCalled cs e
+    goCalled cs (Cast e _) = goCalled cs e
+    goCalled cs (Tick _ e) = goCalled cs e
+    goCalled cs e = go cs e
 
     goBind cs (NonRec b e) = item cs (Left b) : goRhs cs b e
     goBind cs (Rec bs) =
@@ -399,12 +560,6 @@ isCallHead v = not (isJust (isDataConId_maybe v)) && not (isJoinId v)
 isDataConHead :: CoreExpr -> Bool
 isDataConHead (Var v) = isJust (isDataConId_maybe v)
 isDataConHead _ = False
-
--- | Remove the casts and ticks around an expression.
-stripCastsTicks :: CoreExpr -> CoreExpr
-stripCastsTicks (Cast e _) = stripCastsTicks e
-stripCastsTicks (Tick _ e) = stripCastsTicks e
-stripCastsTicks e = e
 
 -- | The function that an expression calls, if the expression is a call with
 -- at least one value argument.
@@ -596,7 +751,7 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
                  | otherwise        = emptyVarSet
             -- The body is in return position only for an eligible binding;
             -- there its tail constructions are the unavoidable output repack.
-        in go boundaryEligible lams [b] cs0 callEnvStart body
+        in go boundaryEligible lams [b] (coldBody cs0 body) callEnvStart body
     goBind (Rec bs) = bs >>= (\(v, e) -> goBind (NonRec v e))
 
     -- A @case@ scrutinee is a boundary unpack when, after peeling any 'Cast' or
@@ -707,7 +862,8 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
 
     -- A construction's fields stay in return position; the arguments of an
     -- ordinary call/jump are consumed inputs, so they leave return position.
-    -- An argument may be evaluated later, so it is never cold (see
+    -- An argument may be evaluated later, so it is never cold, unless it is
+    -- passed to a join point parameter that is only called (see
     -- 'ColdState').
     goE inRet lams parents cs ce e@(App _ _) =
         let (fun, args) = collectArgs e
@@ -716,9 +872,12 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
                 _ -> []
             argRet = inRet && isDataConHead fun
             argCe = ce { ceArgOf = argCallee (ceArgOf ce) fun }
+            goArg called a
+                | called = goCalled lams parents cs argCe a
+                | otherwise = go argRet lams parents (coldDefer cs) argCe a
         in emit cs hit
             ++ go inRet lams parents cs ce fun
-            ++ concatMap (go argRet lams parents (coldDefer cs) argCe) args
+            ++ concat (zipWith goArg (calledArgs (csCalled cs) fun) args)
 
     goE inRet _ parents cs ce (Var i) =
         emit cs (dataConHit inRet (ceArgOf ce) parents i)
@@ -759,6 +918,18 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
     goE _ _ _ _ _ (Lit _) = []
     goE _ _ _ _ _ (Type _) = []
     goE _ _ _ _ _ (Coercion _) = []
+
+    -- An argument passed to a join point parameter that is only called is
+    -- not deferred, and neither is the body of a lambda there (see
+    -- 'csCalled').
+    goCalled
+        :: VarSet -> [CoreBind] -> ColdState -> CallEnv -> CoreExpr
+        -> [([CoreBind], Context)]
+    goCalled lams parents cs ce (Lam _ e) =
+        goCalled lams parents cs ce { ceArgOf = Nothing } e
+    goCalled lams parents cs ce (Cast e _) = goCalled lams parents cs ce e
+    goCalled lams parents cs ce (Tick _ e) = goCalled lams parents cs ce e
+    goCalled lams parents cs ce e = go False lams parents cs ce e
 
     -- A let-bound RHS is not the binding's return value (conservatively: we do
     -- not chase a let-bound construction that is later returned through its
