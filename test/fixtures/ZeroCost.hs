@@ -19,6 +19,10 @@ import Types
 useMaybe :: Maybe Int -> Int
 useMaybe = maybe 0 (+ 1)
 
+{-# NOINLINE addMaybe #-}
+addMaybe :: Int -> Maybe Int -> Int
+addMaybe n = maybe n (+ n)
+
 {-# NOINLINE useAny #-}
 useAny :: a -> Int
 useAny x = x `seq` 1
@@ -59,6 +63,17 @@ forbidMaybe n = useMaybe Nothing - n
 fusible :: Int -> Int
 fusible n = useAny (Stop :: Step Int Int) + n
 
+-- GHC floats the constant Just 5 to a top-level binding, which is a static
+-- closure, so its constructions are not reported.
+{-# ANN staticJust (PermitConstructions []) #-}
+staticJust :: Int -> Int
+staticJust n = addMaybe n (Just 5)
+
+-- The constructions in a top-level thunk are reported.
+{-# ANN cafJust (PermitConstructions []) #-}
+cafJust :: Int -> Int
+cafJust n = useMaybe (Just 5) + n
+
 -- A match is reported.
 {-# ANN matchBool (PermitPatternMatches []) #-}
 matchBool :: Int -> Int
@@ -84,7 +99,8 @@ coldError :: Int -> Int
 coldError n =
     if n > 100 then error ("too big: " ++ show n) else useMaybe (Just n)
 
--- The call stack is built for every call.
+-- The call stack is a static closure, but the IP dictionary is passed at
+-- every call, so the IP class is reported.
 {-# ANN hotStack (PermitConstructions []) #-}
 {-# ANN hotStack (PermitTypeClasses []) #-}
 hotStack :: Int -> Int

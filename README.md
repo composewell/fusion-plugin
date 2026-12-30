@@ -303,6 +303,19 @@ no entries in the permitted list:
 * A construction of a constructor without fields, such as `True`, `()` or
   `Nothing`. It does not allocate. A pattern match on such a type is still
   reported.
+* A construction in a static closure. This is a top-level binding whose
+  right-hand side is a constructor applied to variables, literals or other
+  such applications, such as `lvl = Right ()`, which GHC floats out of a
+  function. GHC allocates it once for the program, so a reference to it
+  does not allocate. A top-level thunk is not a static closure, so its
+  constructions are still reported.
+
+  As a side effect, a call stack is not reported even on a hot path,
+  because GHC builds its `SrcLoc` and `CallStack` values as static
+  closures. However, the cost of a call stack is the call of a
+  `HasCallStack` function that is not inlined, and it is still visible.
+  `PermitTypeClasses` reports the `IP` class, and with GHC 9.14 the
+  construction of the `IP` dictionary at the call is also reported.
 * `UnsafeEquality`, which `unsafeCoerce` matches on. GHC removes these
   matches when it generates code.
 
