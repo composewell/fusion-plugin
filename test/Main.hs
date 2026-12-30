@@ -6,7 +6,8 @@
 module Main (main) where
 
 import Control.Monad (unless)
-import Data.List (intercalate, isInfixOf, isPrefixOf, sort, (\\))
+import Data.List
+    (intercalate, isInfixOf, isPrefixOf, isSuffixOf, sort, (\\))
 import System.Directory (createDirectoryIfMissing)
 import System.Environment (getExecutablePath)
 import System.Exit (ExitCode(..), exitFailure)
@@ -97,6 +98,16 @@ expectMessages expected (code, output) =
     wanted = sort (map (sortLists . (prefix ++)) expected)
     actual = sort (map sortLists (filter isMessage output))
 
+-- | Check that each pair of a start and an end matches a line of the output.
+-- A detail line of the verbose output contains the names of generated
+-- binders, which change, so only its start and its end are checked.
+expectLines :: [(String, String)] -> (ExitCode, [String]) -> [String]
+expectLines expected (_, output) =
+    [ "missing line: " ++ start ++ "..." ++ end
+    | (start, end) <- expected
+    , not (any (\l -> start `isPrefixOf` l && end `isSuffixOf` l) output)
+    ]
+
 -- | Check that the compilation fails and prints a message that contains the
 -- given text.
 expectFailure :: String -> (ExitCode, [String]) -> [String]
@@ -176,6 +187,10 @@ tests root =
     , ( "A data family in a list matches the constructors of its instances"
       , expectMessages dataFamily <$> run "DataFamily" []
       )
+    , ( "With verbose=2 the reason for each redundant entry is printed"
+      , (\r -> expectMessages explain r ++ expectLines explainLines r)
+            <$> run "Explain" ["verbose=2"]
+      )
     , ( "A type synonym in Core matches the type that it stands for"
       , expectMessages synonym <$> run "Synonym" []
       )
@@ -225,6 +240,27 @@ tests root =
             ++ " DataFamily.usePair: [DataFamily.Pair]"
         ]
 
+    explain =
+        [ "Check unfused (final)..."
+        , "explained: redundant PermitConstructions entries (safe to"
+            ++ " remove): [" ++ maybeType ++ ", Explain.Big, " ++ charType
+            ++ "]"
+        , "explained: " ++ maybeType ++ " " ++ zeroCostHits
+        , "explained: Explain.Big " ++ zeroCostHits
+        , "explained: " ++ charType ++ " does not occur in the Core"
+        , "explained: redundant PermitTypeClasses entries (safe to"
+            ++ " remove): [" ++ showClass ++ ", " ++ eqClass ++ "]"
+        , "explained: " ++ showClass ++ " occurs only in cold code"
+        , "explained: " ++ eqClass ++ " does not occur in the Core"
+        ]
+
+    zeroCostHits = "occurs only in hits that cost nothing at run time:"
+
+    explainLines =
+        [ ("    nullary construction: ", ": Nothing :: " ++ maybeType)
+        , ("    in cold code: ", ": Big :: Explain.Big")
+        ]
+
     synonym =
         [ "forceAlias: found forbidden pattern matches at the calls to"
             ++ " Synonym.alias: [Synonym.T]"
@@ -264,6 +300,8 @@ tests root =
     -- it passes to a function, and the SrcLoc fields are no longer boxed Ints.
 #if __GLASGOW_HASKELL__ >= 914
     intType = "GHC.Internal.Types.Int"
+    charType = "GHC.Internal.Types.Char"
+    eqClass = "GHC.Internal.Classes.Eq"
     boolType = "GHC.Internal.Types.Bool"
     ipClass = "GHC.Internal.Classes.IP"
     primModule = "GHC.Internal.Prim"
@@ -271,6 +309,8 @@ tests root =
     hotStackInt = []
 #else
     intType = "GHC.Types.Int"
+    charType = "GHC.Types.Char"
+    eqClass = "GHC.Classes.Eq"
     boolType = "GHC.Types.Bool"
     ipClass = "GHC.Classes.IP"
     primModule = "GHC.Prim"
@@ -279,12 +319,14 @@ tests root =
 #endif
 #if __GLASGOW_HASKELL__ >= 910
     maybeType = "GHC.Internal.Maybe.Maybe"
+    showClass = "GHC.Internal.Show.Show"
     eitherType = "GHC.Internal.Data.Either.Either"
     errorCall = "GHC.Internal.Exception.ErrorCall"
     srcLoc = "GHC.Internal.Stack.Types.SrcLoc"
     callStack = "GHC.Internal.Stack.Types.CallStack"
 #else
     maybeType = "GHC.Maybe.Maybe"
+    showClass = "GHC.Show.Show"
     eitherType = "Data.Either.Either"
     errorCall = "GHC.Exception.ErrorCall"
     srcLoc = "GHC.Stack.Types.SrcLoc"

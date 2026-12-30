@@ -5,6 +5,7 @@ module Fusion.Plugin.Common
     (
     -- * Options and reporting mode
       ReportMode(..)
+    , isVerbose
     , Options(..)
 
     -- * Debug helpers
@@ -181,6 +182,10 @@ data ReportMode =
     | ReportVerbose1
     | ReportVerbose2
     deriving (Eq, Show)
+
+-- | True for @verbose=2@ and above.
+isVerbose :: ReportMode -> Bool
+isVerbose mode = mode `notElem` [ReportSilent, ReportWarn]
 
 data Options = Options
     { optionsDumpCore :: Bool

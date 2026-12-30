@@ -68,6 +68,7 @@ import Fusion.Plugin.Common
     , exprVarOccs
     , getAnnotationsByStableName
     , getNonRecBinder
+    , isVerbose
     , listPath
     , lookupBinderAnn
     , modulePackageName
@@ -1271,12 +1272,16 @@ reportInspected
             isFuseHit ctx =
                 maybe False (isJust . lookupUFM anns) (contextTyConName ctx)
             dropZeroCost ctx = permit && not (isFuseHit ctx)
-            notZeroCost (_, ctx) =
-                not (dropZeroCost ctx
-                    && (isNullaryConstruction ctx || isUnsafeEqualityHit ctx))
-            coldState = memberColdState permit hot loops
-        let allHits = filter (inPosition . snd)
-                    $ filter notZeroCost
+            isZeroCost ctx =
+                dropZeroCost ctx
+                    && (isNullaryConstruction ctx || isUnsafeEqualityHit ctx)
+            -- The hits to report. The hits in cold code are left out if
+            -- 'cold' is 'True', and the other hits that cost nothing at run
+            -- time if 'zeroCost' is 'True'. The explanation of the redundant
+            -- entries uses the hits that are not left out.
+            hitsWith cold zeroCost =
+                filter (inPosition . snd)
+                    $ filter (\(_, ctx) -> not (zeroCost && isZeroCost ctx))
                     $ filter keep
                     $ filter (\(_, ctx) ->
                                   inspectBoundaries || not (isBoundary ctx))
@@ -1289,9 +1294,11 @@ reportInspected
                         (\(v, e) ->
                             containsAnns dflags isInteresting
                                 (boundaryEligibleBinder allBinds b v e)
-                                dropZeroCost (coldState v)
+                                dropZeroCost
+                                (memberColdState (cold && permit) hot loops v)
                                 (NonRec v e))
                         (binderClosure allBinds b)
+        let allHits = hitsWith True True
             -- The hits at the call boundaries of the permitted functions are
             -- allowed, except the Fuse types.
             permittedCall (_, ctx) =
@@ -1302,7 +1309,7 @@ reportInspected
                         (contextCallee ctx)
             results =
                 filter (not . permittedCall) (filterExcluded exclusion allHits)
-        warnStalePermitted ni functions allHits
+        warnStalePermitted ni functions allHits (hitsWith False False)
         if null results
         then return 0
         else do
@@ -1323,15 +1330,21 @@ reportInspected
     -- predicate for these directives is @const True@, so 'allHits' holds
     -- every (allocating) type occurrence in the relevant position(s).
     -- A permitted function is stale if no hit is at a call to it.
-    warnStalePermitted ni functions allHits =
+    -- With verbose=2 and above, the reason is printed for each stale type
+    -- (see 'explainStale'). 'everyHit' holds the hits that are not left out
+    -- as cold or as costing nothing at run time.
+    warnStalePermitted ni functions allHits everyHit =
         case niPermit ni of
             Nothing -> return ()
             Just (label, _) -> do
-                let hits = if inspectUnboxed then allHits else keepBoxedOnly allHits
+                let boxed hs =
+                        if inspectUnboxed then hs else keepBoxedOnly hs
+                    hits = boxed allHits
                     present = mapMaybe (contextTyConName . snd) hits
                     callees = mapMaybe (contextCallee . snd) hits
+                    staleTypes = filter (`notElem` present) (niExplicit ni)
                     stale =
-                        filter (`notElem` present) (niExplicit ni)
+                        staleTypes
                             ++ [ n
                                | (n, names) <- functions
                                , not
@@ -1345,6 +1358,37 @@ reportInspected
                             ++ " entries (safe to remove): ["
                             ++ DL.intercalate ", " (map qualifiedName stale)
                             ++ "]"
+                when (isVerbose reportMode) $
+                    mapM_ (explainStale (boxed everyHit)) staleTypes
+
+    -- Print why a type in a Permit list is redundant. Either it does not
+    -- occur, or it occurs only in hits that cost nothing at run time, which
+    -- are listed with the reason that each is left out.
+    explainStale everyHit n =
+        let ofType = filter ((== Just n) . contextTyConName . snd) everyHit
+            reason ctx
+                | isUnsafeEqualityHit ctx = "UnsafeEquality"
+                | isNullaryConstruction ctx = "nullary construction"
+                | otherwise = "in cold code"
+            showHit (bs, ctx) =
+                "    " ++ reason ctx ++ ": "
+                    ++ case ctx of
+                        CaseAlt _ _ alt ->
+                            showDetailsScrutinize dflags reportMode
+                                (bs, Left alt)
+                        CaseScrut _ _ v ->
+                            showDetailsScrutinize dflags reportMode
+                                (bs, Right v)
+                        Constr _ _ con ->
+                            showDetailsConstr dflags reportMode (bs, con)
+            start = "fusion-plugin: " ++ binderDisplayName b ++ ": "
+                    ++ qualifiedName n
+        in if null ofType
+           then putMsgS $ start ++ " does not occur in the Core"
+           else do
+                putMsgS $ start
+                    ++ " occurs only in hits that cost nothing at run time:"
+                putMsgS $ DL.intercalate "\n" $ DL.nub $ map showHit ofType
 
     -- Returns 'True' if any consumed-but-not-constructed fusible type was
     -- reported, so the caller can dump the Core even though this is not a
@@ -1500,8 +1544,6 @@ reportInspectedClasses
                 case ispec of
                     PermitTypeClasses _ -> True
                     ForbidTypeClasses _ -> False
-            hot = hotMembers allBinds b
-            loops = closureLoops allBinds b
             coldState = memberColdState permit hot loops
             allClasses = concatMap
                          (\(v, e) ->
@@ -1522,6 +1564,9 @@ reportInspectedClasses
                     report ispec hits
             return 1
 
+    hot = hotMembers allBinds b
+    loops = closureLoops allBinds b
+
     report _ hits =
         let names = DL.nub (map qualifiedTyConName hits)
         in putMsgS $ "fusion-plugin: "
@@ -1530,16 +1575,32 @@ reportInspectedClasses
                    ++ DL.intercalate ", " names ++ "]"
 
     -- Warn about 'PermitTypeClasses' entries that never occur in the binding,
-    -- so that stale classes can be pruned from the permit list.
+    -- so that stale classes can be pruned from the permit list. With
+    -- verbose=2 and above, print for each whether it occurs in cold code.
     warnStalePermitted (PermitTypeClasses thAllow) allClasses = do
         allowed <- resolveTHNames thAllow
         let present = map getName allClasses
             stale = filter (`notElem` present) allowed
+            everyClass =
+                map getName
+                    $ concatMap
+                        (\(v, e) ->
+                            classTyConsInBind
+                                (memberColdState False hot loops v)
+                                (NonRec v e))
+                        (binderClosure allBinds b)
+            explain n =
+                putMsgS $ "fusion-plugin: " ++ binderDisplayName b ++ ": "
+                    ++ qualifiedName n
+                    ++ if n `elem` everyClass
+                       then " occurs only in cold code"
+                       else " does not occur in the Core"
         unless (null stale) $
             putMsgS $ "fusion-plugin: "
                     ++ binderDisplayName b
                     ++ ": redundant PermitTypeClasses entries (safe to remove): ["
                     ++ DL.intercalate ", " (map qualifiedName stale) ++ "]"
+        when (isVerbose reportMode) $ mapM_ explain stale
     warnStalePermitted _ _ = return ()
 reportInspectedClasses _ _ _ _ _ (Rec _) =
     error "reportInspectedClasses: expecting only NonRec binders"
