@@ -1453,15 +1453,16 @@ reportInspected
                 dropZeroCost ctx
                     && (isNullaryConstruction ctx || isUnsafeEqualityHit ctx)
             -- The hits to report. The hits in cold code are left out if
-            -- 'cold' is 'True', and the other hits that cost nothing at run
-            -- time if 'zeroCost' is 'True'. The explanation of the redundant
-            -- entries uses the hits that are not left out.
-            hitsWith cold zeroCost =
+            -- 'cold' is 'True', the other hits that cost nothing at run time
+            -- if 'zeroCost' is 'True', and the hits at the boundary of the
+            -- binding if 'boundary' is 'True'. The explanation of the
+            -- redundant entries uses the hits that are not left out.
+            hitsWith cold zeroCost boundary =
                 filter (inPosition . snd)
                     $ filter (\(_, ctx) -> not (zeroCost && isZeroCost ctx))
                     $ filter keep
                     $ filter (\(_, ctx) ->
-                                  inspectBoundaries || not (isBoundary ctx))
+                                  not (boundary && isLeftOutBoundary ctx))
                     -- Boundary detection runs on every closure member, worker
                     -- included -- not just the wrapper. A sum-typed argument is
                     -- not W/W-unpacked, so its boundary unpack lands in the
@@ -1475,7 +1476,7 @@ reportInspected
                                 (memberColdState (cold && permit) hot loops v)
                                 (NonRec v e))
                         (binderClosure allBinds b)
-        let allHits = hitsWith True True
+        let allHits = hitsWith True True True
             -- The hits at the call boundaries of the permitted functions are
             -- allowed, except the Fuse types.
             permittedCall (_, ctx) =
@@ -1486,7 +1487,7 @@ reportInspected
                         (contextCallee ctx)
             results =
                 filter (not . permittedCall) (filterExcluded exclusion allHits)
-        warnStalePermitted ni functions allHits (hitsWith False False)
+        warnStalePermitted ni functions allHits (hitsWith False False False)
         if null results
         then return 0
         else do
@@ -1497,6 +1498,10 @@ reportInspected
             return 1
 
     thisModule = nameModule_maybe (getName b)
+
+    -- A hit at the boundary of the binding, which is not reported without
+    -- the inspect-boundaries option (see 'Context').
+    isLeftOutBoundary ctx = not inspectBoundaries && isBoundary ctx
 
     -- Evaluated only with a Permit list.
     hot = hotMembers allBinds b
@@ -1509,7 +1514,8 @@ reportInspected
     -- A permitted function is stale if no hit is at a call to it.
     -- With verbose=2 and above, the reason is printed for each stale type
     -- (see 'explainStale'). 'everyHit' holds the hits that are not left out
-    -- as cold or as costing nothing at run time.
+    -- as cold, as costing nothing at run time or as at the boundary of the
+    -- binding.
     warnStalePermitted ni functions allHits everyHit =
         case niPermit ni of
             Nothing -> return ()
@@ -1539,11 +1545,12 @@ reportInspected
                     mapM_ (explainStale (boxed everyHit)) staleTypes
 
     -- Print why a type in a Permit list is redundant. Either it does not
-    -- occur, or it occurs only in hits that cost nothing at run time, which
-    -- are listed with the reason that each is left out.
+    -- occur, or it occurs only in hits that are not reported, which are
+    -- listed with the reason that each is left out.
     explainStale everyHit n =
         let ofType = filter ((== Just n) . contextTyConName . snd) everyHit
             reason ctx
+                | isLeftOutBoundary ctx = "at the boundary of the binding"
                 | isUnsafeEqualityHit ctx = "UnsafeEquality"
                 | isNullaryConstruction ctx = "nullary construction"
                 | otherwise = "in cold code"
@@ -1564,7 +1571,7 @@ reportInspected
            then putMsgS $ start ++ " does not occur in the Core"
            else do
                 putMsgS $ start
-                    ++ " occurs only in hits that cost nothing at run time:"
+                    ++ " occurs only in hits that are not reported:"
                 putMsgS $ DL.intercalate "\n" $ DL.nub $ map showHit ofType
 
     -- Returns 'True' if any consumed-but-not-constructed fusible type was

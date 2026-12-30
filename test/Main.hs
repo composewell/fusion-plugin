@@ -203,6 +203,9 @@ tests root =
     , ( "The result of a binding is reported with inspect-boundaries"
       , expectMessages boundaryAll <$> run "Boundary" ["inspect-boundaries"]
       )
+    , ( "With verbose=2 a redundant entry for the result is explained"
+      , expectLines boundaryLines <$> run "Boundary" ["verbose=2"]
+      )
     ]
 
     where
@@ -254,8 +257,8 @@ tests root =
         , "explained: redundant PermitConstructions entries (safe to"
             ++ " remove): [" ++ maybeType ++ ", Explain.Big, " ++ charType
             ++ "]"
-        , "explained: " ++ maybeType ++ " " ++ zeroCostHits
-        , "explained: Explain.Big " ++ zeroCostHits
+        , "explained: " ++ maybeType ++ " " ++ notReported
+        , "explained: Explain.Big " ++ notReported
         , "explained: " ++ charType ++ " does not occur in the Core"
         , "explained: redundant PermitTypeClasses entries (safe to"
             ++ " remove): [" ++ showClass ++ ", " ++ eqClass ++ "]"
@@ -263,7 +266,7 @@ tests root =
         , "explained: " ++ eqClass ++ " does not occur in the Core"
         ]
 
-    zeroCostHits = "occurs only in hits that cost nothing at run time:"
+    notReported = "occurs only in hits that are not reported:"
 
     explainLines =
         [ ("    nullary construction: ", ": Nothing :: " ++ maybeType)
@@ -281,12 +284,27 @@ tests root =
         , "escaped: found forbidden type classes [" ++ ipClass ++ "]"
         ]
 
-    boundary = ["lastOf: " ++ constructions [intType]]
+    boundary =
+        [ "lastOf: " ++ constructions [intType]
+        , "staleResult: redundant PermitConstructions entries (safe to"
+            ++ " remove): [" ++ maybeType ++ ", " ++ intType ++ "]"
+        ]
 
     boundaryAll =
         [ "wrap: " ++ constructions [intType, maybeType]
         , "wrapIO: " ++ constructions [intType, maybeType]
         , "lastOf: " ++ constructions [intType, maybeType]
+        ]
+
+    boundaryLines =
+        [ ( prefix ++ "staleResult: " ++ maybeType ++ " " ++ notReported
+          , ""
+          )
+        , ("    at the boundary of the binding: ", ": Just :: " ++ maybeType)
+        , ( prefix ++ "staleResult: " ++ intType ++ " " ++ notReported
+          , ""
+          )
+        , ("    at the boundary of the binding: ", ": I# :: " ++ intType)
         ]
 
     callees =
