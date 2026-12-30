@@ -257,8 +257,9 @@ following names are errors:
 * a data constructor, such as `'I#`, in any list. List the type, such as
   `''Int`, instead;
 * a function in a `Forbid...` list or in a type class list;
-* a type synonym or a type family, such as `''String`. List the type that
-  it stands for, such as `''[]`;
+* a type synonym or a type family, such as `''String`. The report names
+  the type that it stands for, for example a `case` on a `String` value is
+  reported as a match on `[]`. List that type, such as `''[]`;
 * a newtype in a `...Constructions` list, because constructing a newtype
   is a cast in Core. A `...PatternMatches` list can name a newtype such as
   `''IO`, because a `case` that only evaluates an IO action matches it;
