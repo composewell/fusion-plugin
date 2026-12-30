@@ -238,8 +238,7 @@ does not fuse, and `'hGetBuf` is a call that is not inlined.
 
 A `Fuse` annotated type at a permitted call is still reported, because a
 match on the `Step` that a step function returns is the usual way that
-fusion fails. A data constructor name, such as `'I#`, is an error; list
-the type, such as `''Int`, instead.
+fusion fails.
 
 The report lists the hits at the calls to each function that a `Permit...`
 list can name separately, so that you can see which call causes them:
@@ -248,6 +247,30 @@ fusion-plugin: f: found forbidden constructions [M.T]; at the calls to N.g: [GHC
 ```
 If no hit is at a call to a permitted function, the function is reported
 as a redundant entry.
+
+### Names and Annotations that are Errors
+
+A name that the inspection would never match is a compile error, because
+otherwise a list would not forbid or permit what it appears to. The
+following names are errors:
+
+* a data constructor, such as `'I#`, in any list. List the type, such as
+  `''Int`, instead;
+* a function in a `Forbid...` list or in a type class list;
+* a type synonym or a type family, such as `''String`. List the type that
+  it stands for, such as `''[]`;
+* a newtype in a `...Constructions` list, because constructing a newtype
+  is a cast in Core. A `...PatternMatches` list can name a newtype such as
+  `''IO`, because a `case` that only evaluates an IO action matches it;
+* an unboxed type, such as `''Int#`, without the `inspect-unboxed` option
+  (see below);
+* a type that is not a class in a type class list.
+
+A data family, on the other hand, matches the constructors of all of its
+instances.
+
+An inspection annotation on the module or on a type is also an error,
+because the plugin inspects only top-level bindings.
 
 ### Including Unboxed Types in the Inspection
 

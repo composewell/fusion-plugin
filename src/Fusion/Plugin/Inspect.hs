@@ -32,9 +32,9 @@ import Panic (throwGhcExceptionIO, GhcException(ProgramError))
 
 -- Functions that a permitted function renames
 #if MIN_VERSION_ghc(9,2,0)
-import GHC.Types.TyThing (lookupId)
+import GHC.Types.TyThing (TyThing(ATyCon), lookupId, lookupThing)
 #elif MIN_VERSION_ghc(9,0,0)
-import GHC.Driver.Types (lookupId)
+import GHC.Driver.Types (TyThing(ATyCon), lookupId, lookupThing)
 #endif
 
 -- Cold code
@@ -63,6 +63,7 @@ import Fusion.Plugin.Common
     , binderClosure
     , binderDisplayName
     , constrTyCon
+    , familyTyCon
     , dumpBindCore
     , exprVarOccs
     , getAnnotationsByStableName
@@ -623,7 +624,7 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
         :: Bool -> Maybe Id -> [CoreBind] -> Id -> [([CoreBind], Context)]
     dataConHit inRet callee parents i
         | Just dcon <- isDataConId_maybe i
-        , isInteresting (getName (dataConTyCon dcon)) =
+        , isInteresting (getName (familyTyCon (dataConTyCon dcon))) =
             [(parents, Constr inRet callee i)]
         | otherwise = []
 
@@ -636,7 +637,7 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
         -> [([CoreBind], Context)]
     scrutHit parents boundary callee bndr =
         case tyConAppTyConPicky_maybe (varType bndr) of
-            Just tycon | isInteresting (getName tycon) ->
+            Just tycon | isInteresting (getName (familyTyCon tycon)) ->
                 [(parents, CaseScrut boundary callee bndr)]
             _ -> []
 
@@ -690,7 +691,7 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
                                   go inRet lams parents cs altCe expr1))
             boundary = isBoundaryScrut lams scrut
             hit =
-                case altsContainsAnn dflags isInteresting alts of
+                case altsContainsAnn familyTyCon dflags isInteresting alts of
                     Just x -> [(parents, CaseAlt boundary callee x)]
                     -- 'altsContainsAnn' recognizes an interesting type only
                     -- through a matched data constructor. A default-only (or
@@ -783,20 +784,21 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
 
 contextTyConName :: Context -> Maybe Name
 contextTyConName (CaseAlt _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
-    Just (getName $ dataConTyCon dcon)
+    Just (getName $ familyTyCon $ dataConTyCon dcon)
 contextTyConName (CaseAlt _ _ _) = Nothing
 contextTyConName (CaseScrut _ _ bndr) =
-    getName <$> tyConAppTyConPicky_maybe (varType bndr)
+    getName . familyTyCon <$> tyConAppTyConPicky_maybe (varType bndr)
 contextTyConName (Constr _ _ con) = getName <$> constrTyCon con
 
 -- | Like 'contextTyConName' but yields the fully-qualified @Module.Type@ name
 -- (via 'qualifiedTyConName') used in reports rather than the raw 'Name'.
 contextQualifiedName :: Context -> Maybe String
 contextQualifiedName (CaseAlt _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
-    Just (qualifiedTyConName (dataConTyCon dcon))
+    Just (qualifiedTyConName (familyTyCon (dataConTyCon dcon)))
 contextQualifiedName (CaseAlt _ _ _) = Nothing
 contextQualifiedName (CaseScrut _ _ bndr) =
-    qualifiedTyConName <$> tyConAppTyConPicky_maybe (varType bndr)
+    qualifiedTyConName . familyTyCon
+        <$> tyConAppTyConPicky_maybe (varType bndr)
 contextQualifiedName (Constr _ _ con) = qualifiedTyConName <$> constrTyCon con
 
 -- | The callee of the call boundary of a hit, if any (see 'Context').
@@ -925,7 +927,7 @@ showDetailsScrutinize dflags reportMode (binds, Right bndr) =
                 _ -> error "showDetailsScrutinize: unreachable"
         tstr =
             case tyConAppTyConPicky_maybe (varType bndr) of
-                Just tc -> " :: " ++ qualifiedTyConName tc
+                Just tc -> " :: " ++ qualifiedTyConName (familyTyCon tc)
                 Nothing -> ""
     in listPath dflags binds ++ ": " ++ vstr ++ tstr
 
@@ -961,31 +963,134 @@ data NormInspect = NormInspect
     -- ^ The directive rendered for the detailed report banner.
     }
 
--- | Split the names of a Permit list into types and functions. A data
--- constructor name is an error: it would match nothing, and the type name
--- was probably meant.
-splitPermitted :: String -> String -> [Name] -> CoreM ([Name], [Name])
-splitPermitted bndrName label names = do
-    let cons = filter isDataConName names
-    unless (null cons) $
-        liftIO $ throwGhcExceptionIO $ ProgramError $
-            "fusion-plugin: " ++ bndrName ++ ": " ++ label
-                ++ " lists data constructor(s) ["
-                ++ DL.intercalate ", " (map qualifiedName cons)
-                ++ "]; list the type instead, for example ''Int, not 'I#."
-    return
-        ( filter (\n -> not (isVarName n || isDataConName n)) names
-        , filter isVarName names
-        )
+-- | Throw an exception if a list names a data constructor, or a function when
+-- the list does not accept functions. Such a name would match nothing, so the
+-- list would not forbid or permit what the reader expects. The arguments are
+-- the name of the annotated binder, the annotation, whether the list accepts
+-- function names, and the names of the list.
+checkNames :: String -> String -> Bool -> [Name] -> CoreM ()
+checkNames bndrName label acceptFunctions names = do
+    rejectNames bndrName label "data constructor(s)"
+        "list the type instead, for example ''Int, not 'I#."
+        (filter isDataConName names)
+    unless acceptFunctions $
+        rejectNames bndrName label "function(s)"
+            ("only the Permit lists of pattern matches and constructions "
+                ++ "accept function names.")
+            (filter isVarName names)
+
+-- | Throw an exception for the names of a list that match nothing, if there
+-- are any. The arguments are the name of the annotated binder, the
+-- annotation, what the names are, a hint to fix the list, and the names.
+rejectNames :: String -> String -> String -> String -> [Name] -> CoreM ()
+rejectNames _ _ _ _ [] = return ()
+rejectNames bndrName label what hint bad =
+    liftIO $ throwGhcExceptionIO $ ProgramError $
+        "fusion-plugin: " ++ bndrName ++ ": " ++ label ++ " lists "
+            ++ what ++ " ["
+            ++ DL.intercalate ", " (map qualifiedName bad)
+            ++ "]; " ++ hint
+
+-- | The type constructors of type names, 'Nothing' for a name that does not
+-- name a type constructor. The plugin looks up an imported name in the
+-- interfaces, and a name of the current module in its type constructors,
+-- which are the first argument.
+lookupTyCons :: [TyCon] -> [Name] -> CoreM [(Name, Maybe TyCon)]
+lookupTyCons localTyCons names = do
+    thisModule <- getModule
+    mapM (look thisModule) names
+
+    where
+
+    look thisModule n
+        | nameIsLocalOrFrom thisModule n =
+            return (n, DL.find ((== n) . getName) localTyCons)
+        | otherwise = do
+            thing <- lookupThing n
+            return
+                ( n
+                , case thing of
+                    ATyCon tc -> Just tc
+                    _ -> Nothing
+                )
+
+-- | 'checkNames' for a list of pattern matches or constructions, and also
+-- throw an exception if the list names a type that never occurs in the
+-- positions that the plugin inspects:
+--
+-- * a type synonym or a type family, because the Core has the type that it
+--   stands for;
+-- * a newtype in a list of constructions, because constructing it is a cast
+--   in the Core. A list of pattern matches can name a newtype, because a
+--   @case@ that only evaluates a value of the newtype, such as an IO action,
+--   is a match on it. A class is not rejected, because GHC represents the
+--   dictionary of a class with one method as a newtype in some versions and
+--   not in others, for example 'IP';
+-- * an unboxed type without the @inspect-unboxed@ option, because the
+--   report leaves out the unboxed types.
+--
+-- The arguments are the type constructors of the current module, whether
+-- @inspect-unboxed@ is on, the name of the annotated binder, the annotation,
+-- whether the list is a list of constructions, whether it accepts function
+-- names, and the names of the list.
+checkTypeNames
+    :: [TyCon] -> Bool -> String -> String -> Bool -> Bool -> [Name]
+    -> CoreM ()
+checkTypeNames
+        localTyCons inspectUnboxed bndrName label constructions
+        acceptFunctions names = do
+    checkNames bndrName label acceptFunctions names
+    found <-
+        lookupTyCons localTyCons
+            (filter (\n -> not (isVarName n || isDataConName n)) names)
+    let with p = [n | (n, Just tc) <- found, p tc]
+    rejectNames bndrName label "type synonym(s) or type family(s)"
+        "list the type that it stands for, for example ''[] for String."
+        (with (\tc -> isTypeSynonymTyCon tc || isTypeFamilyTyCon tc))
+    when constructions $
+        rejectNames bndrName label "newtype(s)"
+            ("constructing a newtype is a cast in Core; list the type that "
+                ++ "it wraps.")
+            (with (\tc -> isNewTyCon tc && not (isClassTyCon tc)))
+    unless inspectUnboxed $
+        rejectNames bndrName label "unboxed type(s)"
+            ("the report includes the unboxed types only with the "
+                ++ "inspect-unboxed option.")
+            (with isUnboxedTyCon)
+
+-- | 'checkNames' for a type class list, and also throw an exception if the
+-- list names a type that is not a class, which would match nothing. The
+-- first argument is the type constructors of the current module.
+checkClassNames :: [TyCon] -> String -> String -> [Name] -> CoreM ()
+checkClassNames localTyCons bndrName label names = do
+    checkNames bndrName label False names
+    found <- lookupTyCons localTyCons names
+    rejectNames bndrName label "type(s) that are not classes"
+        "list a class, for example ''Num."
+        [n | (n, tc) <- found, not (maybe False isClassTyCon tc)]
+
+-- | Split the names of a Permit list into types and functions, after
+-- 'checkTypeNames'.
+splitPermitted
+    :: [TyCon] -> Bool -> String -> String -> Bool -> [Name]
+    -> CoreM ([Name], [Name])
+splitPermitted
+        localTyCons inspectUnboxed bndrName label constructions names = do
+    checkTypeNames
+        localTyCons inspectUnboxed bndrName label constructions True names
+    return (filter (not . isVarName) names, filter isVarName names)
 
 -- | Normalize an 'InspectPatternMatches' directive. All of its constructors
 -- act on the scrutinizing (pattern-match) position.
 normPatternMatches
-    :: String -> Bool -> UNIQ_FM -> InspectPatternMatches -> CoreM NormInspect
-normPatternMatches bndrName inspectFused anns d = do
+    :: [TyCon] -> Bool -> String -> Bool -> UNIQ_FM -> InspectPatternMatches
+    -> CoreM NormInspect
+normPatternMatches localTyCons inspectUnboxed bndrName inspectFused anns d = do
     (interesting, excl, explicit, fns, permit, banner) <- case d of
         ForbidPatternMatches thNames -> do
             names <- resolveTHNames thNames
+            checkTypeNames localTyCons inspectUnboxed bndrName
+                "ForbidPatternMatches" False False names
             return
                 ( forbidding inspectFused anns names
                 , []
@@ -997,7 +1102,8 @@ normPatternMatches bndrName inspectFused anns d = do
         PermitPatternMatches thAllow -> do
             (types, functions) <-
                 resolveTHNames thAllow
-                    >>= splitPermitted bndrName "PermitPatternMatches"
+                    >>= splitPermitted localTyCons inspectUnboxed bndrName
+                            "PermitPatternMatches" False
             return
                 ( const True
                 , types
@@ -1020,11 +1126,14 @@ normPatternMatches bndrName inspectFused anns d = do
 -- | Normalize an 'InspectConstructions' directive. All of its constructors act
 -- on the constructing (allocating) position.
 normConstructions
-    :: String -> Bool -> UNIQ_FM -> InspectConstructions -> CoreM NormInspect
-normConstructions bndrName inspectFused anns d = do
+    :: [TyCon] -> Bool -> String -> Bool -> UNIQ_FM -> InspectConstructions
+    -> CoreM NormInspect
+normConstructions localTyCons inspectUnboxed bndrName inspectFused anns d = do
     (interesting, excl, explicit, fns, permit, banner) <- case d of
         ForbidConstructions thNames -> do
             names <- resolveTHNames thNames
+            checkTypeNames localTyCons inspectUnboxed bndrName
+                "ForbidConstructions" True False names
             return
                 ( forbidding inspectFused anns names
                 , []
@@ -1036,7 +1145,8 @@ normConstructions bndrName inspectFused anns d = do
         PermitConstructions thAllow -> do
             (types, functions) <-
                 resolveTHNames thAllow
-                    >>= splitPermitted bndrName "PermitConstructions"
+                    >>= splitPermitted localTyCons inspectUnboxed bndrName
+                            "PermitConstructions" True
             return
                 ( const True
                 , types
@@ -1111,24 +1221,24 @@ consumedFusibleTyCons fuseAnns e0 =
 -- fired -- so the caller can dump the Core for it without counting it as a
 -- violation.
 reportInspected
-    :: DynFlags -> ReportMode -> Bool -> Bool -> Bool -> UNIQ_FM
+    :: DynFlags -> ReportMode -> Bool -> Bool -> Bool -> [TyCon] -> UNIQ_FM
     -> INSPECT_PM_FM -> INSPECT_CONSTR_FM
     -> [(CoreBndr, CoreExpr)] -> CoreBind -> CoreM (Int, Bool)
 reportInspected
         dflags reportMode inspectFused inspectUnboxed inspectBoundaries
-        anns pmAnns constrAnns allBinds (NonRec b _)
+        localTyCons anns pmAnns constrAnns allBinds (NonRec b _)
     | subsumedBySameName allBinds b = return (0, False)
     | otherwise = do
         n1 <- maybe (return 0)
                 (\d ->
-                    normPatternMatches
+                    normPatternMatches localTyCons inspectUnboxed
                         (binderDisplayName b) inspectFused anns d
                         >>= go)
                 (lookupBinderAnn b pmAnns)
         (n2, advised) <- maybe (return (0, False))
                 (\d -> do
-                    ni <- normConstructions (binderDisplayName b) inspectFused
-                            anns d
+                    ni <- normConstructions localTyCons inspectUnboxed
+                            (binderDisplayName b) inspectFused anns d
                     r <- go ni
                     -- Advisory only: references to fusible values that fusion
                     -- would try to inline away. Not counted as a violation, but
@@ -1310,7 +1420,7 @@ reportInspected
             uniqBinders patternMatches showDetailsScrutinize
         showInfo b dflags reportMode "CONSTRUCT"
             uniqConstr constrs showDetailsConstr
-reportInspected _ _ _ _ _ _ _ _ _ (Rec _) =
+reportInspected _ _ _ _ _ _ _ _ _ _ (Rec _) =
     error "reportInspected: expecting only NonRec binders"
 
 -------------------------------------------------------------------------------
@@ -1347,12 +1457,15 @@ classTyConsInBind cs bind =
 
 -- | Build the "isInteresting" predicate over class 'Name's for a given
 -- 'InspectTypeClasses' directive.
-inspectClassPredicate :: InspectTypeClasses -> CoreM (Name -> Bool)
-inspectClassPredicate (ForbidTypeClasses thNames) = do
+inspectClassPredicate
+    :: [TyCon] -> String -> InspectTypeClasses -> CoreM (Name -> Bool)
+inspectClassPredicate localTyCons bndrName (ForbidTypeClasses thNames) = do
     names <- resolveTHNames thNames
+    checkClassNames localTyCons bndrName "ForbidTypeClasses" names
     return (\n -> n `elem` names)
-inspectClassPredicate (PermitTypeClasses thAllow) = do
+inspectClassPredicate localTyCons bndrName (PermitTypeClasses thAllow) = do
     allowed <- resolveTHNames thAllow
+    checkClassNames localTyCons bndrName "PermitTypeClasses" allowed
     return (\n -> n `notElem` allowed)
 
 -- | If the given top level bind's own binder carries an 'InspectTypeClasses'
@@ -1363,11 +1476,13 @@ inspectClassPredicate (PermitTypeClasses thAllow) = do
 reportInspectedClasses
     :: DynFlags
     -> ReportMode
+    -> [TyCon]
     -> INSPECT_CLASSES_FM
     -> [(CoreBndr, CoreExpr)]
     -> CoreBind
     -> CoreM Int
-reportInspectedClasses dflags reportMode classAnns allBinds (NonRec b _) =
+reportInspectedClasses
+        dflags reportMode localTyCons classAnns allBinds (NonRec b _) =
     case lookupBinderAnn b classAnns of
         Just ispec | not (subsumedBySameName allBinds b) -> go ispec
         _ -> return 0
@@ -1375,7 +1490,8 @@ reportInspectedClasses dflags reportMode classAnns allBinds (NonRec b _) =
     where
 
     go ispec = do
-        isInteresting <- inspectClassPredicate ispec
+        isInteresting <-
+            inspectClassPredicate localTyCons (binderDisplayName b) ispec
         -- With a Permit list, the classes in cold code are not reported.
         let permit =
                 case ispec of
@@ -1422,7 +1538,7 @@ reportInspectedClasses dflags reportMode classAnns allBinds (NonRec b _) =
                     ++ ": redundant PermitTypeClasses entries (safe to remove): ["
                     ++ DL.intercalate ", " (map qualifiedName stale) ++ "]"
     warnStalePermitted _ _ = return ()
-reportInspectedClasses _ _ _ _ (Rec _) =
+reportInspectedClasses _ _ _ _ _ (Rec _) =
     error "reportInspectedClasses: expecting only NonRec binders"
 
 -------------------------------------------------------------------------------
@@ -1673,11 +1789,11 @@ fusionReport mesg reportMode runInspect opts guts = do
                        dflags reportMode (optionsInspectFused opts)
                        (optionsInspectUnboxed opts)
                        (optionsInspectBoundaries opts)
-                       anns pmAnns constrAnns allBinds bind
+                       (mg_tcs guts) anns pmAnns constrAnns allBinds bind
               else return (0, False)
         n2 <- if runInspect
               then reportInspectedClasses
-                       dflags reportMode classAnns allBinds bind
+                       dflags reportMode (mg_tcs guts) classAnns allBinds bind
               else return 0
         n3 <- if runInspect
               then reportCoreSize reportMode sizeAnns allBinds bind

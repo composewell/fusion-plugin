@@ -135,6 +135,47 @@ tests root =
     , ( "A data constructor name in a Permit list is an error"
       , expectFailure "lists data constructor(s)" <$> run "BadName" []
       )
+    , ( "A data constructor name in a Forbid list is an error"
+      , expectFailure "ForbidPatternMatches lists data constructor(s)"
+            <$> run "BadForbid" []
+      )
+    , ( "A function name in a Forbid list is an error"
+      , expectFailure "ForbidConstructions lists function(s)"
+            <$> run "BadFunction" []
+      )
+    , ( "A type that is not a class in a type class list is an error"
+      , expectFailure "PermitTypeClasses lists type(s) that are not classes"
+            <$> run "BadClass" []
+      )
+    , ( "A local type that is not a class in a type class list is an error"
+      , expectFailure "ForbidTypeClasses lists type(s) that are not classes"
+            <$> run "BadLocalClass" []
+      )
+    , ( "A local class in a type class list is accepted"
+      , expectMessages [] <$> run "LocalClass" ["werror"]
+      )
+    , ( "A type synonym in a list is an error"
+      , expectFailure "ForbidConstructions lists type synonym(s)"
+            <$> run "BadSynonym" []
+      )
+    , ( "A newtype in a list of constructions is an error"
+      , expectFailure "ForbidConstructions lists newtype(s)"
+            <$> run "BadNewtype" []
+      )
+    , ( "An unboxed type in a list without inspect-unboxed is an error"
+      , expectFailure "PermitConstructions lists unboxed type(s)"
+            <$> run "BadUnboxed" []
+      )
+    , ( "An inspection annotation on the module is an error"
+      , expectFailure "annotation is on the module"
+            <$> run "BadModuleAnn" []
+      )
+    , ( "An inspection annotation on a type is an error"
+      , expectFailure "annotation is on 'T'" <$> run "BadTypeAnn" []
+      )
+    , ( "A data family in a list matches the constructors of its instances"
+      , expectMessages dataFamily <$> run "DataFamily" []
+      )
     ]
 
     where
@@ -174,6 +215,11 @@ tests root =
             ++ ipAt "GHC.Internal.Err.error"
         , "noExit: found forbidden constructions at the calls to "
             ++ primModule ++ ".writeMutVar#: [" ++ intType ++ "]"
+        ]
+
+    dataFamily =
+        [ "familyCons: found forbidden constructions at the calls to"
+            ++ " DataFamily.usePair: [DataFamily.Pair]"
         ]
 
     callees =

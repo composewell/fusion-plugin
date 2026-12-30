@@ -159,7 +159,7 @@ needInlineCaseAlt
 needInlineCaseAlt dflags parents anns bndr =
     let mesg = "Binder: " ++ listPath dflags parents
         parentBndr = getNonRecBinder (head parents)
-        matched = altsContainsAnn dflags (isJust . lookupUFM anns) bndr
+        matched = altsContainsAnn id dflags (isJust . lookupUFM anns) bndr
     in if hasNoInlineBinder parentBndr
        then case matched of
                 Just (ALT_CONSTR(DataAlt dcon,_,_)) ->
