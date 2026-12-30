@@ -307,6 +307,18 @@ no entries in the permitted list:
 A `Fuse` annotated type is reported even in these cases, and a
 `Forbid...` annotation reports its types everywhere.
 
+Because of these rules, an entry can be redundant although its type occurs
+in the Core. With `verbose=2` and above, the plugin says why each redundant
+entry is redundant. Either the type does not occur in the Core, or it
+occurs only in hits that cost nothing at run time. In the second case, the
+plugin lists these hits with the reason that each is not reported:
+```
+fusion-plugin: f: GHC.Internal.Maybe.Maybe occurs only in hits that cost nothing at run time:
+    nullary construction: lvl_s3gX: Nothing :: GHC.Internal.Maybe.Maybe
+    in cold code: $wlvl_s3iC: Just :: GHC.Internal.Maybe.Maybe
+```
+For a redundant type class, the plugin says whether it occurs in cold code.
+
 ### Inspecting type class dictionaries
 
 To check the presence or absence of type classes in the Core of a binding,
