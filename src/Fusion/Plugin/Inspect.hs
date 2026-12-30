@@ -125,7 +125,9 @@ import Fusion.Plugin.Common
 -- annotated function's direct @$w@ worker /is/ included. Excluded on the
 -- output side: any construction not in the direct tail spine -- one fed into a
 -- call\/jump, let-bound, or built inside a nested lambda -- since it is
--- consumed within the binding. Anything excluded is a real fusion hit.
+-- consumed within the binding. The tail of the body of a join point is in the
+-- tail spine if the let that defines it is. Anything excluded is a real
+-- fusion hit.
 --
 -- The 'Maybe Id' is the callee of a call boundary (see 'CallEnv'). It is the
 -- function that a construction is passed to, or whose result a match takes
@@ -894,7 +896,7 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
                     NonRec v rhs | Just g <- callHead rhs ->
                         ce { ceResults = extendVarEnv (ceResults ce) v g }
                     _ -> ce
-        in goLet lams parents cs1 ce expr1 bndr
+        in goLet inRet lams parents cs1 ce expr1 bndr
             ++ go inRet lams parents cs1 bodyCe expr1
     -- A lambda nested below the top-level parameters (a stepper, join point or
     -- continuation) binds a value produced within the binding, not one handed in
@@ -933,15 +935,19 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
 
     -- A let-bound RHS is not the binding's return value (conservatively: we do
     -- not chase a let-bound construction that is later returned through its
-    -- binder), so it is traversed with 'inRet' = 'False'. The RHS of a join
-    -- point runs when it is jumped to, but any other RHS may be evaluated
-    -- later, so it is never cold (see 'ColdState'). The constructions in a
-    -- non-recursive RHS are passed to a function if the binder is passed only
-    -- to that function in the body of the let.
+    -- binder), so it is traversed with 'inRet' = 'False'. However, a join
+    -- point is always in tail position, so the result of its body is the
+    -- result of the let, and the body is in return position if the let is.
+    -- For example, a loop returns its result from the body of a join point
+    -- at its exit. The RHS of a join point runs when it is jumped to, but any
+    -- other RHS may be evaluated later, so it is never cold (see
+    -- 'ColdState'). The constructions in a non-recursive RHS are passed to a
+    -- function if the binder is passed only to that function in the body of
+    -- the let.
     goLet
-        :: VarSet -> [CoreBind] -> ColdState -> CallEnv -> CoreExpr -> CoreBind
-        -> [([CoreBind], Context)]
-    goLet lams parents cs ce body lbind =
+        :: Bool -> VarSet -> [CoreBind] -> ColdState -> CallEnv -> CoreExpr
+        -> CoreBind -> [([CoreBind], Context)]
+    goLet inRet lams parents cs ce body lbind =
         case lbind of
             NonRec b expr1 -> goRhs b expr1 (soleCallee b body)
             Rec bs -> bs >>= (\(b, expr1) -> goRhs b expr1 Nothing)
@@ -951,7 +957,7 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
         goRhs b expr1 argOf
             | isJoinId b =
                 let (_, jbody) = collectNBinders (idJoinArity b) expr1
-                in go False lams (NonRec b expr1 : parents) cs
+                in go inRet lams (NonRec b expr1 : parents) cs
                     ce { ceArgOf = Nothing } jbody
             | otherwise =
                 go False lams (NonRec b expr1 : parents) (coldDefer cs)
