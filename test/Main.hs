@@ -176,6 +176,9 @@ tests root =
     , ( "A data family in a list matches the constructors of its instances"
       , expectMessages dataFamily <$> run "DataFamily" []
       )
+    , ( "A type synonym in Core matches the type that it stands for"
+      , expectMessages synonym <$> run "Synonym" []
+      )
     ]
 
     where
@@ -220,6 +223,11 @@ tests root =
     dataFamily =
         [ "familyCons: found forbidden constructions at the calls to"
             ++ " DataFamily.usePair: [DataFamily.Pair]"
+        ]
+
+    synonym =
+        [ "forceAlias: found forbidden pattern matches at the calls to"
+            ++ " Synonym.alias: [Synonym.T]"
         ]
 
     callees =

@@ -231,9 +231,11 @@ altsContainsAnn _ _ _ ((ALT_CONSTR(LitAlt _,_,_)):_) =
 -- than the 'Id's own type: a non-nullary constructor's own type is a
 -- function over its fields (e.g. @(:) :: a -> [a] -> [a]@), and even a
 -- nullary constructor's is forall-quantified (e.g. @[] :: forall a. [a]@),
--- so neither is itself the constructed type that 'tyConAppTyConPicky_maybe'
+-- so neither is itself the constructed type that 'tyConAppTyCon_maybe'
 -- can see. Falls back to the 'Id's own type for a bare boxed-use hit that is
--- not itself a constructor (e.g. a local binder of the annotated type). The
+-- not itself a constructor (e.g. a local binder of the annotated type).
+-- 'tyConAppTyCon_maybe' expands type synonyms, so a binder of type @String@
+-- resolves to @[]@, which is the type that a list in an annotation names. The
 -- constructor of a data family instance resolves to the family (see
 -- 'familyTyCon').
 constrTyCon :: Id -> Maybe TyCon
@@ -241,7 +243,7 @@ constrTyCon con =
     familyTyCon <$>
         case isDataConId_maybe con of
             Just dcon -> Just (dataConTyCon dcon)
-            Nothing -> tyConAppTyConPicky_maybe (varType con)
+            Nothing -> tyConAppTyCon_maybe (varType con)
 
 -- | Like GHC 'getAnnotations' but keyed by 'OccName' string instead of by
 -- 'Name' (i.e. by 'Unique'). 'getAnnotations' folds annotations into a

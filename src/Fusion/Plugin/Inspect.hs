@@ -632,11 +632,14 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
     -- constructor: a scrutiny hit when the case binder's type is an
     -- interesting TyCon. Used for a default-only (or literal) case, which
     -- matches no data constructor, so the type must come from the scrutinee.
+    -- The type of the binder can be a type synonym, such as @String@.
+    -- 'tyConAppTyCon_maybe' expands it, so the hit names the type that the
+    -- synonym stands for, which is the type that a list can name.
     scrutHit
         :: [CoreBind] -> Bool -> Maybe Id -> CoreBndr
         -> [([CoreBind], Context)]
     scrutHit parents boundary callee bndr =
-        case tyConAppTyConPicky_maybe (varType bndr) of
+        case tyConAppTyCon_maybe (varType bndr) of
             Just tycon | isInteresting (getName (familyTyCon tycon)) ->
                 [(parents, CaseScrut boundary callee bndr)]
             _ -> []
@@ -787,7 +790,7 @@ contextTyConName (CaseAlt _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
     Just (getName $ familyTyCon $ dataConTyCon dcon)
 contextTyConName (CaseAlt _ _ _) = Nothing
 contextTyConName (CaseScrut _ _ bndr) =
-    getName . familyTyCon <$> tyConAppTyConPicky_maybe (varType bndr)
+    getName . familyTyCon <$> tyConAppTyCon_maybe (varType bndr)
 contextTyConName (Constr _ _ con) = getName <$> constrTyCon con
 
 -- | Like 'contextTyConName' but yields the fully-qualified @Module.Type@ name
@@ -798,7 +801,7 @@ contextQualifiedName (CaseAlt _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
 contextQualifiedName (CaseAlt _ _ _) = Nothing
 contextQualifiedName (CaseScrut _ _ bndr) =
     qualifiedTyConName . familyTyCon
-        <$> tyConAppTyConPicky_maybe (varType bndr)
+        <$> tyConAppTyCon_maybe (varType bndr)
 contextQualifiedName (Constr _ _ con) = qualifiedTyConName <$> constrTyCon con
 
 -- | The callee of the call boundary of a hit, if any (see 'Context').
@@ -859,7 +862,7 @@ isBoxedHit (CaseAlt _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
 isBoxedHit (CaseAlt _ _ _) = True
 isBoxedHit (CaseScrut _ _ bndr) =
     maybe True (not . isUnboxedTyCon)
-        (tyConAppTyConPicky_maybe (varType bndr))
+        (tyConAppTyCon_maybe (varType bndr))
 isBoxedHit (Constr _ _ con) =
     case isDataConId_maybe con of
         -- A genuine data-constructor 'Id' is never itself the "bare
@@ -872,7 +875,7 @@ isBoxedHit (Constr _ _ con) =
         Nothing ->
             not (isFunTy (varType con))
             && maybe True (not . isUnboxedTyCon)
-                     (tyConAppTyConPicky_maybe (varType con))
+                     (tyConAppTyCon_maybe (varType con))
 
 -- | Drop the hits that can never represent boxing (see 'isBoxedHit').
 keepBoxedOnly
@@ -926,7 +929,7 @@ showDetailsScrutinize dflags reportMode (binds, Right bndr) =
                 ReportVerbose2 -> showSDoc dflags (ppr $ head binds)
                 _ -> error "showDetailsScrutinize: unreachable"
         tstr =
-            case tyConAppTyConPicky_maybe (varType bndr) of
+            case tyConAppTyCon_maybe (varType bndr) of
                 Just tc -> " :: " ++ qualifiedTyConName (familyTyCon tc)
                 Nothing -> ""
     in listPath dflags binds ++ ": " ++ vstr ++ tstr
@@ -1185,7 +1188,7 @@ consumedFusibleTyCons fuseAnns e0 =
 
     fusibleRef i
         | Nothing <- isDataConId_maybe i
-        , Just tc <- tyConAppTyConPicky_maybe (varType i)
+        , Just tc <- tyConAppTyCon_maybe (varType i)
         , isJust (lookupUFM fuseAnns (getName tc)) = unitUniqSet tc
         | otherwise = emptyUniqSet
 
