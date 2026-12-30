@@ -135,6 +135,14 @@ tests root =
     , ( "A data constructor name in a Permit list is an error"
       , expectFailure "lists data constructor(s)" <$> run "BadName" []
       )
+    , ( "A data constructor name in a Forbid list is an error"
+      , expectFailure "ForbidPatternMatches lists data constructor(s)"
+            <$> run "BadForbid" []
+      )
+    , ( "A function name in a Forbid list is an error"
+      , expectFailure "ForbidConstructions lists function(s)"
+            <$> run "BadFunction" []
+      )
     ]
 
     where

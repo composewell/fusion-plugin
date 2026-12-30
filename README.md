@@ -238,8 +238,12 @@ does not fuse, and `'hGetBuf` is a call that is not inlined.
 
 A `Fuse` annotated type at a permitted call is still reported, because a
 match on the `Step` that a step function returns is the usual way that
-fusion fails. A data constructor name, such as `'I#`, is an error; list
-the type, such as `''Int`, instead.
+fusion fails.
+
+A data constructor name, such as `'I#`, in any list is an error; list the
+type, such as `''Int`, instead. A function name is an error in a
+`Forbid...` list and in a type class list. Such a name would match
+nothing, so the list would not forbid or permit what it appears to.
 
 The report lists the hits at the calls to each function that a `Permit...`
 list can name separately, so that you can see which call causes them:

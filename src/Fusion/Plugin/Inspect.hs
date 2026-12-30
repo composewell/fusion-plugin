@@ -961,22 +961,36 @@ data NormInspect = NormInspect
     -- ^ The directive rendered for the detailed report banner.
     }
 
--- | Split the names of a Permit list into types and functions. A data
--- constructor name is an error: it would match nothing, and the type name
--- was probably meant.
+-- | Throw an exception if a list names a data constructor, or a function when
+-- the list does not accept functions. Such a name would match nothing, so the
+-- list would not forbid or permit what the reader expects. The arguments are
+-- the name of the annotated binder, the annotation, whether the list accepts
+-- function names, and the names of the list.
+checkNames :: String -> String -> Bool -> [Name] -> CoreM ()
+checkNames bndrName label acceptFunctions names = do
+    reject (filter isDataConName names) "data constructor(s)"
+        "list the type instead, for example ''Int, not 'I#."
+    unless acceptFunctions $
+        reject (filter isVarName names) "function(s)"
+            "only the Permit lists of pattern matches and constructions \
+            \accept function names."
+
+    where
+
+    reject [] _ _ = return ()
+    reject bad what hint =
+        liftIO $ throwGhcExceptionIO $ ProgramError $
+            "fusion-plugin: " ++ bndrName ++ ": " ++ label ++ " lists "
+                ++ what ++ " ["
+                ++ DL.intercalate ", " (map qualifiedName bad)
+                ++ "]; " ++ hint
+
+-- | Split the names of a Permit list into types and functions, after
+-- 'checkNames'.
 splitPermitted :: String -> String -> [Name] -> CoreM ([Name], [Name])
 splitPermitted bndrName label names = do
-    let cons = filter isDataConName names
-    unless (null cons) $
-        liftIO $ throwGhcExceptionIO $ ProgramError $
-            "fusion-plugin: " ++ bndrName ++ ": " ++ label
-                ++ " lists data constructor(s) ["
-                ++ DL.intercalate ", " (map qualifiedName cons)
-                ++ "]; list the type instead, for example ''Int, not 'I#."
-    return
-        ( filter (\n -> not (isVarName n || isDataConName n)) names
-        , filter isVarName names
-        )
+    checkNames bndrName label True names
+    return (filter (not . isVarName) names, filter isVarName names)
 
 -- | Normalize an 'InspectPatternMatches' directive. All of its constructors
 -- act on the scrutinizing (pattern-match) position.
@@ -986,6 +1000,7 @@ normPatternMatches bndrName inspectFused anns d = do
     (interesting, excl, explicit, fns, permit, banner) <- case d of
         ForbidPatternMatches thNames -> do
             names <- resolveTHNames thNames
+            checkNames bndrName "ForbidPatternMatches" False names
             return
                 ( forbidding inspectFused anns names
                 , []
@@ -1025,6 +1040,7 @@ normConstructions bndrName inspectFused anns d = do
     (interesting, excl, explicit, fns, permit, banner) <- case d of
         ForbidConstructions thNames -> do
             names <- resolveTHNames thNames
+            checkNames bndrName "ForbidConstructions" False names
             return
                 ( forbidding inspectFused anns names
                 , []
@@ -1347,12 +1363,14 @@ classTyConsInBind cs bind =
 
 -- | Build the "isInteresting" predicate over class 'Name's for a given
 -- 'InspectTypeClasses' directive.
-inspectClassPredicate :: InspectTypeClasses -> CoreM (Name -> Bool)
-inspectClassPredicate (ForbidTypeClasses thNames) = do
+inspectClassPredicate :: String -> InspectTypeClasses -> CoreM (Name -> Bool)
+inspectClassPredicate bndrName (ForbidTypeClasses thNames) = do
     names <- resolveTHNames thNames
+    checkNames bndrName "ForbidTypeClasses" False names
     return (\n -> n `elem` names)
-inspectClassPredicate (PermitTypeClasses thAllow) = do
+inspectClassPredicate bndrName (PermitTypeClasses thAllow) = do
     allowed <- resolveTHNames thAllow
+    checkNames bndrName "PermitTypeClasses" False allowed
     return (\n -> n `notElem` allowed)
 
 -- | If the given top level bind's own binder carries an 'InspectTypeClasses'
@@ -1375,7 +1393,7 @@ reportInspectedClasses dflags reportMode classAnns allBinds (NonRec b _) =
     where
 
     go ispec = do
-        isInteresting <- inspectClassPredicate ispec
+        isInteresting <- inspectClassPredicate (binderDisplayName b) ispec
         -- With a Permit list, the classes in cold code are not reported.
         let permit =
                 case ispec of
