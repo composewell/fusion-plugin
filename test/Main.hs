@@ -131,38 +131,52 @@ expectFailure text (code, output) =
 -- | A test is a name and an action that returns the list of failures.
 type Test = (String, IO [String])
 
--- | Skip a test with GHC 9.4 and older. The Core that these versions generate
--- for its fixture has other hits, for example the constructions of the
--- strings of the error messages.
-sinceGhc96 :: Test -> Test
-#if __GLASGOW_HASKELL__ >= 906
-sinceGhc96 = id
-#else
-sinceGhc96 (name, _) = (name ++ " (skipped before GHC 9.6)", return [])
-#endif
+-- | Skip a test with the versions of GHC before the given one, such as 906
+-- for GHC 9.6. The hits in these tests depend on the Core that GHC and base
+-- generate, and older versions have other hits. For example, before GHC 9.6
+-- the strings of the error messages are constructed where they are used,
+-- and before GHC 9.4 hGetBufSome is not a cast of hGetBufSome1. With GHC
+-- 8.10, the plugin reports nothing for the Fuse types of the imported
+-- module Types.
+since :: Int -> Test -> Test
+since version test@(name, _)
+    | (__GLASGOW_HASKELL__ :: Int) >= version = test
+    | otherwise =
+        ( name ++ " (skipped before GHC " ++ show major ++ "." ++ show minor
+            ++ ")"
+        , return []
+        )
+
+    where
+
+    (major, minor) = version `divMod` 100
 
 tests :: FilePath -> [Test]
 tests root =
     [ ( "Fuse and FuseTypes eliminate the types"
       , expectMessages [] <$> run "Fused" ["werror"]
       )
-    , ( "The types are not eliminated with fuse-ignore"
-      , expectFailure "fused: found forbidden"
-            <$> run "Fused" ["werror", "fuse-ignore"]
-      )
-    , ( "NoFuse and NoFuseTypes keep the types"
-      , expectFailure "noFuse: found forbidden" <$> run "Unfused" ["werror"]
-      )
-    , ( "Violations do not fail the build without werror"
-      , expectMessages unfused <$> run "Unfused" []
-      )
-    , sinceGhc96
+    , since 900
+        ( "The types are not eliminated with fuse-ignore"
+        , expectFailure "fused: found forbidden"
+              <$> run "Fused" ["werror", "fuse-ignore"]
+        )
+    , since 900
+        ( "NoFuse and NoFuseTypes keep the types"
+        , expectFailure "noFuse: found forbidden" <$> run "Unfused" ["werror"]
+        )
+    , since 900
+        ( "Violations do not fail the build without werror"
+        , expectMessages unfused <$> run "Unfused" []
+        )
+    , since 906
         ( "Permit lists ignore the hits that cost nothing at run time"
         , expectMessages zeroCost <$> run "ZeroCost" []
         )
-    , ( "Function names in Permit lists allow their call boundaries"
-      , expectMessages callees <$> run "Callees" []
-      )
+    , since 904
+        ( "Function names in Permit lists allow their call boundaries"
+        , expectMessages callees <$> run "Callees" []
+        )
     , ( "A data constructor name in a Permit list is an error"
       , expectFailure "lists data constructor(s)" <$> run "BadName" []
       )
@@ -207,7 +221,7 @@ tests root =
     , ( "A data family in a list matches the constructors of its instances"
       , expectMessages dataFamily <$> run "DataFamily" []
       )
-    , sinceGhc96
+    , since 906
         ( "With verbose=2 the reason for each redundant entry is printed"
         , (\r -> expectMessages explain r ++ expectLines explainLines r)
               <$> run "Explain" ["verbose=2"]
@@ -215,20 +229,21 @@ tests root =
     , ( "A type synonym in Core matches the type that it stands for"
       , expectMessages synonym <$> run "Synonym" []
       )
-    , sinceGhc96
+    , since 906
         ( "An action that a join point only calls is not deferred"
         , expectMessages joinParam <$> run "JoinParam" []
         )
-    , ( "The result of a binding is not reported"
-      , expectMessages boundary <$> run "Boundary" []
-      )
+    , since 904
+        ( "The result of a binding is not reported"
+        , expectMessages boundary <$> run "Boundary" []
+        )
     , ( "The result of a binding is reported with inspect-boundaries"
       , expectMessages boundaryAll <$> run "Boundary" ["inspect-boundaries"]
       )
     , ( "With verbose=2 a redundant entry for the result is explained"
       , expectLines boundaryLines <$> run "Boundary" ["verbose=2"]
       )
-    , sinceGhc96
+    , since 906
         ( "With -g1 and verbose=2 the permitted hits show their source notes"
         , do
               lib <- compile (root </> "G1") NoPlugin ["-g1"] "SrcNotesLib"
