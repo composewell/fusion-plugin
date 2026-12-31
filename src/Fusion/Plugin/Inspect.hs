@@ -53,6 +53,11 @@ import GHC.Core.Stats (exprStats, CoreStats(cs_tm))
 import CoreStats (exprStats, CoreStats(cs_tm))
 #endif
 
+-- Source notes
+#if MIN_VERSION_ghc(9,10,0)
+import GHC.Types.Tickish (CoreTickish, GenTickish(SourceNote))
+#endif
+
 import Fusion.Plugin.Types
 
 import Fusion.Plugin.Common
@@ -132,10 +137,13 @@ import Fusion.Plugin.Common
 -- The 'Maybe Id' is the callee of a call boundary (see 'CallEnv'). It is the
 -- function that a construction is passed to, or whose result a match takes
 -- apart.
+--
+-- The 'SrcNotes' are the source notes around the hit (see 'ceNotes'). They
+-- are used only in the messages.
 data Context
-    = CaseAlt Bool (Maybe Id) (Alt CoreBndr)
-    | CaseScrut Bool (Maybe Id) CoreBndr
-    | Constr Bool (Maybe Id) Id
+    = CaseAlt Bool (Maybe Id) SrcNotes (Alt CoreBndr)
+    | CaseScrut Bool (Maybe Id) SrcNotes CoreBndr
+    | Constr Bool (Maybe Id) SrcNotes Id
 
 -- Inspection detects everything detectable: it looks for interesting types
 -- everywhere in a binding, in every subexpression including case scrutinees.
@@ -207,6 +215,76 @@ participatesInCycle allBinds v e0 = reach (refsOf e0) emptyVarSet
 exprIsDeadEnd :: CoreExpr -> Bool
 exprIsDeadEnd = exprIsBottom
 #endif
+
+-------------------------------------------------------------------------------
+-- Source notes
+-------------------------------------------------------------------------------
+
+-- | The spans of the source notes that GHC puts around an expression when the
+-- code is compiled with @-g1@ or above, outermost first. GHC keeps them in the
+-- unfoldings, so the code that is inlined from another module keeps the
+-- spans of that module. GHC floats and merges the ticks, so the innermost
+-- note is not always the origin of the expression.
+type SrcNotes = [RealSrcSpan]
+
+-- | The span of a source note. With GHC before 9.10, the source notes are
+-- not used, so that the code does not depend on how these versions define
+-- them.
+#if MIN_VERSION_ghc(9,10,0)
+tickSrcSpan :: CoreTickish -> Maybe RealSrcSpan
+tickSrcSpan (SourceNote sp _) = Just sp
+tickSrcSpan _ = Nothing
+#else
+tickSrcSpan :: a -> Maybe RealSrcSpan
+tickSrcSpan _ = Nothing
+#endif
+
+-- | The source notes in the ticks directly around an expression, and the
+-- expression under them.
+collectSrcNotes :: CoreExpr -> (SrcNotes, CoreExpr)
+collectSrcNotes (Tick t e) =
+    let (ns, e1) = collectSrcNotes e
+    in (maybe ns (: ns) (tickSrcSpan t), e1)
+collectSrcNotes e = ([], e)
+
+-- | The source notes of an expression: the notes directly around it, or the
+-- notes of the enclosing expression if it has none.
+nestSrcNotes :: SrcNotes -> SrcNotes -> SrcNotes
+nestSrcNotes outer [] = outer
+nestSrcNotes _ ns = ns
+
+-- | Show the source notes, innermost first, for a message. A span that
+-- contains another span of the list, such as the span of a whole definition,
+-- says less about the origin of the hit, so it is left out.
+showSrcNotes :: SrcNotes -> String
+showSrcNotes [] = ""
+showSrcNotes ns =
+    " at " ++ DL.intercalate ", " (map showSpan (reverse specific))
+
+    where
+
+    distinct = DL.nub ns
+    specific =
+        filter
+            (\a -> not (any (\b -> b /= a && containsSpan a b) distinct))
+            distinct
+
+    -- In the form that GHC uses: file:line:col-col for a span on one line,
+    -- file:(line,col)-(line,col) for a span on several lines.
+    showSpan sp =
+        let l1 = srcSpanStartLine sp
+            l2 = srcSpanEndLine sp
+            c1 = srcSpanStartCol sp
+            c2 = srcSpanEndCol sp
+            -- The end column is one past the last character.
+            pos
+                | l1 /= l2 =
+                    "(" ++ show l1 ++ "," ++ show c1 ++ ")-("
+                        ++ show l2 ++ "," ++ show (c2 - 1) ++ ")"
+                | c2 - c1 <= 1 = show l1 ++ ":" ++ show c1
+                | otherwise =
+                    show l1 ++ ":" ++ show c1 ++ "-" ++ show (c2 - 1)
+        in unpackFS (srcSpanFile sp) ++ ":" ++ pos
 
 -------------------------------------------------------------------------------
 -- Join point parameters that are only called
@@ -429,63 +507,71 @@ coldLoops vs cs = cs { csLoops = extendVarSetList (csLoops cs) vs }
 
 -- | The variables, both occurrences and binders, and the types that occur in
 -- an expression outside cold code. The 'Bool' is 'True' for an item in
--- deferred code (see 'csDeferred').
-nonColdItems :: ColdState -> CoreExpr -> [(Bool, Either Var Type)]
-nonColdItems cs0 e0 = go (coldBody cs0 e0) e0
+-- deferred code (see 'csDeferred'). The 'SrcNotes' are the source notes
+-- around the item (see 'nestSrcNotes').
+nonColdItems
+    :: ColdState -> CoreExpr -> [(Bool, SrcNotes, Either Var Type)]
+nonColdItems cs0 e0 = go [] (coldBody cs0 e0) e0
 
     where
 
-    go cs e =
+    go ns cs e =
         let cs1 = coldEnter cs e
-        in if csCold cs1 then [] else goE cs1 e
+        in if csCold cs1 then [] else goE ns cs1 e
 
-    item cs x = (csDeferred cs, x)
+    item ns cs x = (csDeferred cs, ns, x)
 
-    goE cs (Var v) = [item cs (Left v)]
-    goE _ (Lit _) = []
-    goE cs e@(App _ _) =
+    goE ns cs (Var v) = [item ns cs (Left v)]
+    goE _ _ (Lit _) = []
+    goE ns cs e@(App _ _) =
         let (fun, args) = collectArgs e
-        in go cs fun
-            ++ concat (zipWith (goArg cs) (calledArgs (csCalled cs) fun) args)
-    goE cs (Lam b e) =
-        item cs (Left b) : go (if isId b then coldDefer cs else cs) e
-    goE cs (Let b e) =
+        in go ns cs fun
+            ++ concat
+                (zipWith (goArg ns cs) (calledArgs (csCalled cs) fun) args)
+    goE ns cs (Lam b e) =
+        item ns cs (Left b) : go ns (if isId b then coldDefer cs else cs) e
+    goE ns cs (Let b e) =
         let cs1 =
                 case b of
                     Rec bs -> coldLoops (map fst bs) cs
                     NonRec _ _ -> cs
-        in goBind cs1 b ++ go cs1 e
-    goE cs (Case e b t alts) =
-        go cs e
-            ++ [item cs (Left b), item cs (Right t)]
-            ++ concatMap (goAlt cs) alts
-    goE cs (Cast e _) = go cs e
-    goE cs (Tick _ e) = go cs e
-    goE cs (Type t) = [item cs (Right t)]
-    goE _ (Coercion _) = []
+        in goBind ns cs1 b ++ go ns cs1 e
+    goE ns cs (Case e b t alts) =
+        go ns cs e
+            ++ [item ns cs (Left b), item ns cs (Right t)]
+            ++ concatMap (goAlt ns cs) alts
+    goE ns cs (Cast e _) = go ns cs e
+    goE ns cs e@(Tick _ _) =
+        let (ns1, e1) = collectSrcNotes e
+        in go (nestSrcNotes ns ns1) cs e1
+    goE ns cs (Type t) = [item ns cs (Right t)]
+    goE _ _ (Coercion _) = []
 
-    goAlt cs (ALT_CONSTR(_,bs,e)) = map (item cs . Left) bs ++ go cs e
+    goAlt ns cs (ALT_CONSTR(_,bs,e)) =
+        map (item ns cs . Left) bs ++ go ns cs e
 
-    goArg cs called a
-        | called = goCalled cs a
-        | otherwise = go (coldDefer cs) a
+    goArg ns cs called a
+        | called = goCalled ns cs a
+        | otherwise = go ns (coldDefer cs) a
 
     -- An argument passed to a join point parameter that is only called
     -- (see 'csCalled').
-    goCalled cs (Lam b e) = item cs (Left b) : goCalled cs e
-    goCalled cs (Cast e _) = goCalled cs e
-    goCalled cs (Tick _ e) = goCalled cs e
-    goCalled cs e = go cs e
+    goCalled ns cs (Lam b e) = item ns cs (Left b) : goCalled ns cs e
+    goCalled ns cs (Cast e _) = goCalled ns cs e
+    goCalled ns cs e@(Tick _ _) =
+        let (ns1, e1) = collectSrcNotes e
+        in goCalled (nestSrcNotes ns ns1) cs e1
+    goCalled ns cs e = go ns cs e
 
-    goBind cs (NonRec b e) = item cs (Left b) : goRhs cs b e
-    goBind cs (Rec bs) =
-        concatMap (\(b, e) -> item cs (Left b) : goRhs cs b e) bs
+    goBind ns cs (NonRec b e) = item ns cs (Left b) : goRhs ns cs b e
+    goBind ns cs (Rec bs) =
+        concatMap (\(b, e) -> item ns cs (Left b) : goRhs ns cs b e) bs
 
-    goRhs cs b e
+    goRhs ns cs b e
         | isJoinId b =
             let (bs, body) = collectNBinders (idJoinArity b) e
-            in map (item cs . Left) bs ++ go cs body
-        | otherwise = go (coldDefer cs) e
+            in map (item ns cs . Left) bs ++ go ns cs body
+        | otherwise = go ns (coldDefer cs) e
 
 -- | The recursive members of the closure of a binding (see 'csLoops').
 closureLoops :: [(CoreBndr, CoreExpr)] -> CoreBndr -> VarSet
@@ -519,7 +605,7 @@ hotMembers allBinds root = go [(root, False)] emptyVarSet emptyVarSet
 
     refs deferred e =
         [ (v, d)
-        | (d, Left v) <- nonColdItems (coldStart True False deferred loops)
+        | (d, _, Left v) <- nonColdItems (coldStart True False deferred loops)
                             (snd (collectBinders e))
         , v `elemVarSet` topSet
         ]
@@ -618,11 +704,16 @@ data CallEnv = CallEnv
     -- ^ The variables that hold the result of a call, or a field of such a
     -- result, with the function called. In IO code the result comes in an
     -- unboxed tuple.
+    , ceNotes :: SrcNotes
+    -- ^ The source notes around the current expression (see
+    -- 'nestSrcNotes'). They are not related to the calls, but the
+    -- traversal carries them in this environment too.
     }
 
 -- | The 'CallEnv' at the start of the body of a binding.
 callEnvStart :: CallEnv
-callEnvStart = CallEnv { ceArgOf = Nothing, ceResults = emptyVarEnv }
+callEnvStart =
+    CallEnv { ceArgOf = Nothing, ceResults = emptyVarEnv, ceNotes = [] }
 
 -- | The function whose result a @case@ on the given scrutinee takes apart.
 scrutCallee :: CallEnv -> CoreExpr -> Maybe Id
@@ -779,11 +870,11 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
     -- not: even at a boxed type like `Int` it only references a value boxed
     -- elsewhere, so it allocates nothing.
     dataConHit
-        :: Bool -> Maybe Id -> [CoreBind] -> Id -> [([CoreBind], Context)]
-    dataConHit inRet callee parents i
+        :: Bool -> CallEnv -> [CoreBind] -> Id -> [([CoreBind], Context)]
+    dataConHit inRet ce parents i
         | Just dcon <- isDataConId_maybe i
         , isInteresting (getName (familyTyCon (dataConTyCon dcon))) =
-            [(parents, Constr inRet callee i)]
+            [(parents, Constr inRet (ceArgOf ce) (ceNotes ce) i)]
         | otherwise = []
 
     -- Like 'dataConHit' but keyed on a binder's /type/ rather than a data
@@ -794,12 +885,12 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
     -- 'tyConAppTyCon_maybe' expands it, so the hit names the type that the
     -- synonym stands for, which is the type that a list can name.
     scrutHit
-        :: [CoreBind] -> Bool -> Maybe Id -> CoreBndr
+        :: [CoreBind] -> Bool -> Maybe Id -> SrcNotes -> CoreBndr
         -> [([CoreBind], Context)]
-    scrutHit parents boundary callee bndr =
+    scrutHit parents boundary callee notes bndr =
         case tyConAppTyCon_maybe (varType bndr) of
             Just tycon | isInteresting (getName (familyTyCon tycon)) ->
-                [(parents, CaseScrut boundary callee bndr)]
+                [(parents, CaseScrut boundary callee notes bndr)]
             _ -> []
 
     -- Drop the hits in cold code that the caller does not want reported (see
@@ -853,13 +944,15 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
             boundary = isBoundaryScrut lams scrut
             hit =
                 case altsContainsAnn familyTyCon dflags isInteresting alts of
-                    Just x -> [(parents, CaseAlt boundary callee x)]
+                    Just x ->
+                        [(parents, CaseAlt boundary callee (ceNotes ce) x)]
                     -- 'altsContainsAnn' recognizes an interesting type only
                     -- through a matched data constructor. A default-only (or
                     -- literal) case has none, so fall back to the scrutinee's
                     -- type -- otherwise e.g. `case s of _ -> ...` with `s ::
                     -- SPEC` would go unreported.
-                    Nothing -> scrutHit parents boundary callee caseBndr
+                    Nothing ->
+                        scrutHit parents boundary callee (ceNotes ce) caseBndr
         in emit cs hit ++ binders
 
     -- A construction's fields stay in return position; the arguments of an
@@ -870,7 +963,7 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
     goE inRet lams parents cs ce e@(App _ _) =
         let (fun, args) = collectArgs e
             hit = case fun of
-                Var i -> dataConHit inRet (ceArgOf ce) parents i
+                Var i -> dataConHit inRet ce parents i
                 _ -> []
             argRet = inRet && isDataConHead fun
             argCe = ce { ceArgOf = argCallee (ceArgOf ce) fun }
@@ -882,7 +975,7 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
             ++ concat (zipWith goArg (calledArgs (csCalled cs) fun) args)
 
     goE inRet _ parents cs ce (Var i) =
-        emit cs (dataConHit inRet (ceArgOf ce) parents i)
+        emit cs (dataConHit inRet ce parents i)
 
     -- Recursive traversal. A variable bound to the result of a call holds a
     -- result of that call.
@@ -912,9 +1005,12 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
 
     -- A 'Tick' (cost-centre, HPC, or debug/source note, present under -prof,
     -- -fhpc, or -g) wraps a sub-expression, which may itself contain matches or
-    -- constructions, so descend into it.
-    goE inRet lams parents cs ce (Tick _ expr1) =
-        go inRet lams parents cs ce expr1
+    -- constructions, so descend into it. The source notes in the ticks are
+    -- the notes of the hits in the sub-expression.
+    goE inRet lams parents cs ce e@(Tick _ _) =
+        let (notes, expr1) = collectSrcNotes e
+            ce1 = ce { ceNotes = nestSrcNotes (ceNotes ce) notes }
+        in go inRet lams parents cs ce1 expr1
 
     -- These carry no sub-expression to traverse.
     goE _ _ _ _ _ (Lit _) = []
@@ -964,29 +1060,36 @@ containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
                     ce { ceArgOf = argOf } expr1
 
 contextTyConName :: Context -> Maybe Name
-contextTyConName (CaseAlt _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
+contextTyConName (CaseAlt _ _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
     Just (getName $ familyTyCon $ dataConTyCon dcon)
-contextTyConName (CaseAlt _ _ _) = Nothing
-contextTyConName (CaseScrut _ _ bndr) =
+contextTyConName (CaseAlt _ _ _ _) = Nothing
+contextTyConName (CaseScrut _ _ _ bndr) =
     getName . familyTyCon <$> tyConAppTyCon_maybe (varType bndr)
-contextTyConName (Constr _ _ con) = getName <$> constrTyCon con
+contextTyConName (Constr _ _ _ con) = getName <$> constrTyCon con
 
 -- | Like 'contextTyConName' but yields the fully-qualified @Module.Type@ name
 -- (via 'qualifiedTyConName') used in reports rather than the raw 'Name'.
 contextQualifiedName :: Context -> Maybe String
-contextQualifiedName (CaseAlt _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
+contextQualifiedName (CaseAlt _ _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
     Just (qualifiedTyConName (familyTyCon (dataConTyCon dcon)))
-contextQualifiedName (CaseAlt _ _ _) = Nothing
-contextQualifiedName (CaseScrut _ _ bndr) =
+contextQualifiedName (CaseAlt _ _ _ _) = Nothing
+contextQualifiedName (CaseScrut _ _ _ bndr) =
     qualifiedTyConName . familyTyCon
         <$> tyConAppTyCon_maybe (varType bndr)
-contextQualifiedName (Constr _ _ con) = qualifiedTyConName <$> constrTyCon con
+contextQualifiedName (Constr _ _ _ con) =
+    qualifiedTyConName <$> constrTyCon con
 
 -- | The callee of the call boundary of a hit, if any (see 'Context').
 contextCallee :: Context -> Maybe Id
-contextCallee (CaseAlt _ callee _) = callee
-contextCallee (CaseScrut _ callee _) = callee
-contextCallee (Constr _ callee _) = callee
+contextCallee (CaseAlt _ callee _ _) = callee
+contextCallee (CaseScrut _ callee _ _) = callee
+contextCallee (Constr _ callee _ _) = callee
+
+-- | The source notes of a hit (see 'Context').
+contextSrcNotes :: Context -> SrcNotes
+contextSrcNotes (CaseAlt _ _ notes _) = notes
+contextSrcNotes (CaseScrut _ _ notes _) = notes
+contextSrcNotes (Constr _ _ notes _) = notes
 
 -- | Drop any hit whose TyCon 'Name' is in the given exclusion list.
 filterExcluded
@@ -998,22 +1101,22 @@ filterExcluded excl =
 -- position -- a value being deconstructed. Note this is a /use/ of the value,
 -- not an allocation: the box was allocated elsewhere (see 'isBoxedHit').
 isPatternMatch :: Context -> Bool
-isPatternMatch (CaseAlt _ _ _)   = True
-isPatternMatch (CaseScrut _ _ _) = True
-isPatternMatch (Constr _ _ _)    = False
+isPatternMatch (CaseAlt _ _ _ _)   = True
+isPatternMatch (CaseScrut _ _ _ _) = True
+isPatternMatch (Constr _ _ _ _)    = False
 
 -- | True when the hit is an unavoidable boundary pattern deconstruction.
 isBoundary :: Context -> Bool
-isBoundary (CaseAlt b _ _)   = b
-isBoundary (CaseScrut b _ _) = b
-isBoundary (Constr b _ _)    = b
+isBoundary (CaseAlt b _ _ _)   = b
+isBoundary (CaseScrut b _ _ _) = b
+isBoundary (Constr b _ _ _)    = b
 
 -- | True when the type occurs in a constructing (allocating) position -- a
 -- value being built here.
 isConstruction :: Context -> Bool
-isConstruction (Constr _ _ _)    = True
-isConstruction (CaseAlt _ _ _)   = False
-isConstruction (CaseScrut _ _ _) = False
+isConstruction (Constr _ _ _ _)    = True
+isConstruction (CaseAlt _ _ _ _)   = False
+isConstruction (CaseScrut _ _ _ _) = False
 
 -- | True for unboxed TyCons: unboxed primitives (e.g. 'Int#', 'State#'),
 -- unboxed tuples and unboxed sums.
@@ -1035,13 +1138,13 @@ isUnboxedTyCon tycon =
 --
 -- This covers all usage including case scrutiny as well as construction.
 isBoxedHit :: Context -> Bool
-isBoxedHit (CaseAlt _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
+isBoxedHit (CaseAlt _ _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
     not (isUnboxedTyCon (dataConTyCon dcon))
-isBoxedHit (CaseAlt _ _ _) = True
-isBoxedHit (CaseScrut _ _ bndr) =
+isBoxedHit (CaseAlt _ _ _ _) = True
+isBoxedHit (CaseScrut _ _ _ bndr) =
     maybe True (not . isUnboxedTyCon)
         (tyConAppTyCon_maybe (varType bndr))
-isBoxedHit (Constr _ _ con) =
+isBoxedHit (Constr _ _ _ con) =
     case isDataConId_maybe con of
         -- A genuine data-constructor 'Id' is never itself the "bare
         -- reference to something of function type" this guards against
@@ -1065,7 +1168,7 @@ keepBoxedOnly = filter (isBoxedHit . snd)
 -- not allocate. A match on such a type still costs a branch, so a match is
 -- not included.
 isNullaryConstruction :: Context -> Bool
-isNullaryConstruction (Constr _ _ con) =
+isNullaryConstruction (Constr _ _ _ con) =
     case isDataConId_maybe con of
         Just dcon -> dataConRepArity dcon == 0
         Nothing -> False
@@ -1100,7 +1203,7 @@ isStaticConApp e0 =
 -- for the program, and a reference to it does not allocate. The RHS has no
 -- other code, so every construction in it is static.
 isStaticConstruction :: ([CoreBind], Context) -> Bool
-isStaticConstruction ([NonRec _ rhs], Constr _ _ _) = isStaticConApp rhs
+isStaticConstruction ([NonRec _ rhs], Constr _ _ _ _) = isStaticConApp rhs
 isStaticConstruction _ = False
 
 -- | True for a hit on @UnsafeEquality@. CorePrep removes the matches on
@@ -1143,6 +1246,19 @@ showDetailsScrutinize dflags reportMode (binds, Right bndr) =
                 Just tc -> " :: " ++ qualifiedTyConName (familyTyCon tc)
                 Nothing -> ""
     in listPath dflags binds ++ ": " ++ vstr ++ tstr
+
+-- | Show a hit for the detailed report, followed by its source notes.
+showHitDetails :: DynFlags -> ReportMode -> ([CoreBind], Context) -> String
+showHitDetails dflags reportMode (bs, ctx) =
+    let details =
+            case ctx of
+                CaseAlt _ _ _ alt ->
+                    showDetailsScrutinize dflags reportMode (bs, Left alt)
+                CaseScrut _ _ _ v ->
+                    showDetailsScrutinize dflags reportMode (bs, Right v)
+                Constr _ _ _ con ->
+                    showDetailsConstr dflags reportMode (bs, con)
+    in details ++ showSrcNotes (contextSrcNotes ctx)
 
 -------------------------------------------------------------------------------
 -- Inspect pattern matches and constructions
@@ -1521,7 +1637,27 @@ reportInspected
                         (contextCallee ctx)
             results =
                 filter (not . permittedCall) (filterExcluded exclusion allHits)
+            boxedHits =
+                if inspectUnboxed then allHits else keepBoxedOnly allHits
+            callsTo names (_, ctx) =
+                not (isFuseHit ctx)
+                    && maybe False (\g -> any (isCallTo g) names)
+                        (contextCallee ctx)
         warnStalePermitted ni functions allHits (hitsWith False False False)
+        case niPermit ni of
+            Just (label, _) | isVerbose reportMode -> do
+                mapM_
+                    (\(n, names) ->
+                        explainPermitted label n
+                            (filter (callsTo names) boxedHits))
+                    functions
+                mapM_
+                    (\n ->
+                        explainPermitted label n
+                            (filter ((== Just n) . contextTyConName . snd)
+                                boxedHits))
+                    explicit
+            _ -> return ()
         if null results
         then return 0
         else do
@@ -1578,6 +1714,18 @@ reportInspected
                 when (isVerbose reportMode) $
                     mapM_ (explainStale (boxed everyHit)) staleTypes
 
+    -- With verbose=2 and above, print the hits that an entry of a Permit
+    -- list permits, with their source notes, so that the user can find the
+    -- code that needs the entry. A function entry permits the hits at the
+    -- calls to the function.
+    explainPermitted label n hits =
+        unless (null hits) $ do
+            putMsgS $ "fusion-plugin: " ++ binderDisplayName b
+                ++ ": the " ++ label ++ " entry " ++ qualifiedName n
+                ++ " permits:"
+            putMsgS $ DL.intercalate "\n" $ DL.nub
+                $ map (("    " ++) . showHitDetails dflags reportMode) hits
+
     -- Print why a type in a Permit list is redundant. Either it does not
     -- occur, or it occurs only in hits that are not reported, which are
     -- listed with the reason that each is left out.
@@ -1589,17 +1737,9 @@ reportInspected
                 | isNullaryConstruction ctx = "nullary construction"
                 | isStaticConstruction hit = "static closure"
                 | otherwise = "in cold code"
-            showHit hit@(bs, ctx) =
+            showHit hit =
                 "    " ++ reason hit ++ ": "
-                    ++ case ctx of
-                        CaseAlt _ _ alt ->
-                            showDetailsScrutinize dflags reportMode
-                                (bs, Left alt)
-                        CaseScrut _ _ v ->
-                            showDetailsScrutinize dflags reportMode
-                                (bs, Right v)
-                        Constr _ _ con ->
-                            showDetailsConstr dflags reportMode (bs, con)
+                    ++ showHitDetails dflags reportMode hit
             start = "fusion-plugin: " ++ binderDisplayName b ++ ": "
                     ++ qualifiedName n
         in if null ofType
@@ -1666,26 +1806,16 @@ reportInspected
         putMsgS $ "fusion-plugin: "
                 ++ binderDisplayName b
                 ++ ": inspecting (" ++ niBanner ni ++ ")..."
-        let getAlts x =
-                case x of
-                    (bs, CaseAlt _ _ alt) -> Just (bs, Left alt)
-                    (bs, CaseScrut _ _ bndr) -> Just (bs, Right bndr)
-                    _ -> Nothing
-            patternMatches = mapMaybe getAlts results
+        let patternMatches = filter (isPatternMatch . snd) results
             uniqBinders =
                 DL.nub (map (getNonRecBinder . head . fst) patternMatches)
-
-            getConstrs x =
-                case x of
-                    (bs, Constr _ _ con) -> Just (bs, con)
-                    _ -> Nothing
-            constrs = mapMaybe getConstrs results
+            constrs = filter (isConstruction . snd) results
             uniqConstr = DL.nub (map (getNonRecBinder . head . fst) constrs)
 
         showInfo b dflags reportMode "SCRUTINIZE"
-            uniqBinders patternMatches showDetailsScrutinize
+            uniqBinders patternMatches showHitDetails
         showInfo b dflags reportMode "CONSTRUCT"
-            uniqConstr constrs showDetailsConstr
+            uniqConstr constrs showHitDetails
 reportInspected _ _ _ _ _ _ _ _ _ _ (Rec _) =
     error "reportInspected: expecting only NonRec binders"
 
@@ -1701,25 +1831,34 @@ reportInspected _ _ _ _ _ _ _ _ _ _ (Rec _) =
 -- that are classes.
 classTyConsInBind :: ColdState -> CoreBind -> [TyCon]
 classTyConsInBind cs bind =
-    nonDetEltsUniqSet (goBind bind)
+    nonDetEltsUniqSet (mkUniqSet (map fst (classUsesInBind cs bind)))
+
+-- | Like 'classTyConsInBind', but each class 'TyCon' comes with the source
+-- notes of the place where it occurs (see 'nestSrcNotes'), once for each
+-- occurrence.
+classUsesInBind :: ColdState -> CoreBind -> [(TyCon, SrcNotes)]
+classUsesInBind cs bind = goBind bind
 
     where
 
-    fromType t = filterUniqSet isClassTyCon (tyConsOfType t)
+    fromType ns t =
+        [ (tc, ns)
+        | tc <- nonDetEltsUniqSet (tyConsOfType t)
+        , isClassTyCon tc
+        ]
 
-    fromItem (Left v) = fromType (varType v)
-    fromItem (Right t) = fromType t
+    fromItem (_, ns, Left v) = fromType ns (varType v)
+    fromItem (_, ns, Right t) = fromType ns t
 
     goRhs b e
-        | csCold cs = emptyUniqSet
+        | csCold cs = []
         | otherwise =
             let (bs, body) = collectBinders e
-            in unionManyUniqSets
-                (map fromItem
-                    (map Left (b : bs) ++ map snd (nonColdItems cs body)))
+            in concatMap (fromType [] . varType) (b : bs)
+                ++ concatMap fromItem (nonColdItems cs body)
 
     goBind (NonRec b e) = goRhs b e
-    goBind (Rec bs) = unionManyUniqSets (map (uncurry goRhs) bs)
+    goBind (Rec bs) = concatMap (uncurry goRhs) bs
 
 -- | Build the "isInteresting" predicate over class 'Name's for a given
 -- 'InspectTypeClasses' directive.
@@ -1764,12 +1903,22 @@ reportInspectedClasses
                     PermitTypeClasses _ -> True
                     ForbidTypeClasses _ -> False
             coldState = memberColdState permit hot loops
-            allClasses = concatMap
+            classUses = concatMap
                          (\(v, e) ->
-                             classTyConsInBind (coldState v) (NonRec v e))
+                             classUsesInBind (coldState v) (NonRec v e))
                          (binderClosure allBinds b)
+            allClasses = nonDetEltsUniqSet (mkUniqSet (map fst classUses))
             hits = filter (isInteresting . getName) allClasses
         warnStalePermitted ispec allClasses
+        case ispec of
+            PermitTypeClasses _ | isVerbose reportMode ->
+                mapM_
+                    (\tc ->
+                        explainUses classUses tc
+                            $ "the PermitTypeClasses entry "
+                                ++ qualifiedTyConName tc ++ " permits:")
+                    (filter (not . isInteresting . getName) allClasses)
+            _ -> return ()
         if null hits
         then return 0
         else do
@@ -1781,10 +1930,26 @@ reportInspectedClasses
                             ++ binderDisplayName b
                             ++ ": inspecting (" ++ showSDoc dflags (ppr ispec) ++ ")..."
                     report ispec hits
+                    mapM_
+                        (\tc ->
+                            explainUses classUses tc
+                                $ qualifiedTyConName tc ++ " occurs:")
+                        hits
             return 1
 
     hot = hotMembers allBinds b
     loops = closureLoops allBinds b
+
+    -- With verbose=2 and above, print the source notes of the places where a
+    -- class occurs, if the Core has source notes.
+    explainUses classUses tc header =
+        let notes = DL.nub [ns | (t, ns) <- classUses, t == tc, not (null ns)]
+        in unless (null notes) $ do
+            putMsgS $ "fusion-plugin: " ++ binderDisplayName b ++ ": "
+                ++ header
+            putMsgS $ DL.intercalate "\n"
+                $ map (\ns -> "    " ++ qualifiedTyConName tc
+                                ++ showSrcNotes ns) notes
 
     report _ hits =
         let names = DL.nub (map qualifiedTyConName hits)
@@ -2115,20 +2280,16 @@ fusionReport mesg reportMode runInspect opts guts = do
                               (coldStart False False False emptyVarSet)
                               bind
 
-            let getAlts x =
+            let isCaseAlt x =
                     case x of
-                        (bs, CaseAlt _ _ alt) -> Just (bs, alt)
-                        _ -> Nothing
-            let patternMatches = mapMaybe getAlts results
+                        CaseAlt _ _ _ _ -> True
+                        _ -> False
+            let patternMatches = filter (isCaseAlt . snd) results
             let uniqBinders = DL.nub (map (getNonRecBinder . head . fst)
                                           patternMatches)
 
             -- let constrs = constructingBinders anns bind
-            let getConstrs x =
-                    case x of
-                        (bs, Constr _ _ con) -> Just (bs, con)
-                        _ -> Nothing
-            let constrs = mapMaybe getConstrs results
+            let constrs = filter (isConstruction . snd) results
             let uniqConstr = DL.nub (map (getNonRecBinder. head . fst) constrs)
 
             -- TBD: For ReportWarn level prepare a single consolidated list of
@@ -2149,9 +2310,9 @@ fusionReport mesg reportMode runInspect opts guts = do
                             $ map (listPath dflags) allBnds
                 _ -> do
                     showInfo b dflags reportMode "SCRUTINIZE"
-                        uniqBinders patternMatches showDetailsCaseMatch
+                        uniqBinders patternMatches showHitDetails
                     showInfo b dflags reportMode "CONSTRUCT"
-                        uniqConstr constrs showDetailsConstr
+                        uniqConstr constrs showHitDetails
         return (n1 + n2 + n3)
 
     transformBind dflags anns iAnns

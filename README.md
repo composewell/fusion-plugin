@@ -338,6 +338,33 @@ fusion-plugin: f: GHC.Internal.Maybe.Maybe occurs only in hits that are not repo
 ```
 For a redundant type class, the plugin says whether it occurs in cold code.
 
+### Finding the code that needs an entry
+
+With `verbose=2` and above, the plugin also lists the hits that each entry
+of a Permit list permits. For a function entry, these are the hits at the
+calls to the function:
+```
+fusion-plugin: f: the PermitConstructions entry GHC.Internal.Maybe.Maybe permits:
+    $wf_s3df: Just :: GHC.Internal.Maybe.Maybe
+```
+The path of binder names shows where the hit is in the Core of the binding.
+However, it does not show which inlined function produced the hit. To see
+that, compile the module with `-g1`, and also the libraries whose code is
+inlined into it, for example with `ghc-options: -g1` for these packages in
+`cabal.project`. GHC then keeps source notes in the Core, also in the code
+that it inlines from another module, and the plugin prints their spans after
+each hit, innermost first:
+```
+    $wf_s3df: Just :: GHC.Internal.Maybe.Maybe at src/Lib.hs:11:1-30, src/F.hs:14:1-24
+```
+For a type class, the plugin prints the spans of the places where its
+dictionary occurs. The source notes need GHC 9.10 or later.
+
+GHC moves and merges the source notes, so the innermost span is not always
+the code that produced the hit, and a span can cover a whole definition.
+Use `-g1` only to find the code. The annotations follow the Core of the
+build without it.
+
 ### Inspecting type class dictionaries
 
 To check the presence or absence of type classes in the Core of a binding,
