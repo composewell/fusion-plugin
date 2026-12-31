@@ -24,8 +24,16 @@ import CompilerArgs (compilerPath, packageArgs)
 -- | Whether to use the plugin, and with which plugin options.
 data Plugin = NoPlugin | Plugin [String]
 
+-- | The path of a fixture, relative to the root of the package. GHC prints
+-- the spans of the source notes with this path, which uses the path
+-- separator of the system.
+fixturePath :: String -> FilePath
+fixturePath name = "test" </> "fixtures" </> name <.> "hs"
+
 -- | Compile a fixture and return the output of the compiler. The interface and
--- object files are placed in, and imported from, the given directory.
+-- object files are placed in, and imported from, the given directory. GHC 9.2
+-- and older do not look for the interfaces of imported modules in the
+-- @-outputdir@ with @-c@, so the directory is also an import path.
 compile :: FilePath -> Plugin -> [String] -> String -> IO (ExitCode, [String])
 compile outDir plugin opts name = do
     createDirectoryIfMissing True outDir
@@ -48,9 +56,10 @@ compile outDir plugin opts name = do
     args =
         $(packageArgs)
             ++ ["-v0", "-O1", "-fforce-recomp", "-outputdir", outDir]
+            ++ ["-i" ++ outDir]
             ++ pluginArgs
             ++ opts
-            ++ ["-c", "test" </> "fixtures" </> name <.> "hs"]
+            ++ ["-c", fixturePath name]
             ++ ["+RTS", "-M1G", "-RTS"]
 
 -------------------------------------------------------------------------------
@@ -122,27 +131,52 @@ expectFailure text (code, output) =
 -- | A test is a name and an action that returns the list of failures.
 type Test = (String, IO [String])
 
+-- | Skip a test with the versions of GHC before the given one, such as 906
+-- for GHC 9.6. The hits in these tests depend on the Core that GHC and base
+-- generate, and older versions have other hits. For example, before GHC 9.6
+-- the strings of the error messages are constructed where they are used,
+-- and before GHC 9.4 hGetBufSome is not a cast of hGetBufSome1. With GHC
+-- 8.10, the plugin reports nothing for the Fuse types of the imported
+-- module Types.
+since :: Int -> Test -> Test
+since version test@(name, _)
+    | (__GLASGOW_HASKELL__ :: Int) >= version = test
+    | otherwise =
+        ( name ++ " (skipped before GHC " ++ show major ++ "." ++ show minor
+            ++ ")"
+        , return []
+        )
+
+    where
+
+    (major, minor) = version `divMod` 100
+
 tests :: FilePath -> [Test]
 tests root =
     [ ( "Fuse and FuseTypes eliminate the types"
       , expectMessages [] <$> run "Fused" ["werror"]
       )
-    , ( "The types are not eliminated with fuse-ignore"
-      , expectFailure "fused: found forbidden"
-            <$> run "Fused" ["werror", "fuse-ignore"]
-      )
-    , ( "NoFuse and NoFuseTypes keep the types"
-      , expectFailure "noFuse: found forbidden" <$> run "Unfused" ["werror"]
-      )
-    , ( "Violations do not fail the build without werror"
-      , expectMessages unfused <$> run "Unfused" []
-      )
-    , ( "Permit lists ignore the hits that cost nothing at run time"
-      , expectMessages zeroCost <$> run "ZeroCost" []
-      )
-    , ( "Function names in Permit lists allow their call boundaries"
-      , expectMessages callees <$> run "Callees" []
-      )
+    , since 900
+        ( "The types are not eliminated with fuse-ignore"
+        , expectFailure "fused: found forbidden"
+              <$> run "Fused" ["werror", "fuse-ignore"]
+        )
+    , since 900
+        ( "NoFuse and NoFuseTypes keep the types"
+        , expectFailure "noFuse: found forbidden" <$> run "Unfused" ["werror"]
+        )
+    , since 900
+        ( "Violations do not fail the build without werror"
+        , expectMessages unfused <$> run "Unfused" []
+        )
+    , since 906
+        ( "Permit lists ignore the hits that cost nothing at run time"
+        , expectMessages zeroCost <$> run "ZeroCost" []
+        )
+    , since 904
+        ( "Function names in Permit lists allow their call boundaries"
+        , expectMessages callees <$> run "Callees" []
+        )
     , ( "A data constructor name in a Permit list is an error"
       , expectFailure "lists data constructor(s)" <$> run "BadName" []
       )
@@ -187,36 +221,40 @@ tests root =
     , ( "A data family in a list matches the constructors of its instances"
       , expectMessages dataFamily <$> run "DataFamily" []
       )
-    , ( "With verbose=2 the reason for each redundant entry is printed"
-      , (\r -> expectMessages explain r ++ expectLines explainLines r)
-            <$> run "Explain" ["verbose=2"]
-      )
+    , since 906
+        ( "With verbose=2 the reason for each redundant entry is printed"
+        , (\r -> expectMessages explain r ++ expectLines explainLines r)
+              <$> run "Explain" ["verbose=2"]
+        )
     , ( "A type synonym in Core matches the type that it stands for"
       , expectMessages synonym <$> run "Synonym" []
       )
-    , ( "An action that a join point only calls is not deferred"
-      , expectMessages joinParam <$> run "JoinParam" []
-      )
-    , ( "The result of a binding is not reported"
-      , expectMessages boundary <$> run "Boundary" []
-      )
+    , since 906
+        ( "An action that a join point only calls is not deferred"
+        , expectMessages joinParam <$> run "JoinParam" []
+        )
+    , since 904
+        ( "The result of a binding is not reported"
+        , expectMessages boundary <$> run "Boundary" []
+        )
     , ( "The result of a binding is reported with inspect-boundaries"
       , expectMessages boundaryAll <$> run "Boundary" ["inspect-boundaries"]
       )
     , ( "With verbose=2 a redundant entry for the result is explained"
       , expectLines boundaryLines <$> run "Boundary" ["verbose=2"]
       )
-    , ( "With -g1 and verbose=2 the permitted hits show their source notes"
-      , do
-            lib <- compile (root </> "G1") NoPlugin ["-g1"] "SrcNotesLib"
-            res <-
-                compile (root </> "G1") (Plugin ["verbose=2"]) ["-g1"]
-                    "SrcNotes"
-            return
-                $ expectMessages [] lib
-                    ++ expectMessages srcNotes res
-                    ++ expectLines srcNoteLines res
-      )
+    , since 906
+        ( "With -g1 and verbose=2 the permitted hits show their source notes"
+        , do
+              lib <- compile (root </> "G1") NoPlugin ["-g1"] "SrcNotesLib"
+              res <-
+                  compile (root </> "G1") (Plugin ["verbose=2"]) ["-g1"]
+                      "SrcNotes"
+              return
+                  $ expectMessages [] lib
+                      ++ expectMessages srcNotes res
+                      ++ expectLines srcNoteLines res
+        )
     ]
 
     where
@@ -348,8 +386,6 @@ tests root =
             ++ " remove): [Callees.useAny]"
         ]
 
-    hGetBufSome1 = "GHC.Internal.IO.Handle.Text.hGetBufSome1"
-
     readMutVar =
         "; at the calls to " ++ primModule ++ ".readMutVar#: [" ++ intType
             ++ "]"
@@ -388,6 +424,7 @@ tests root =
 #endif
 #if __GLASGOW_HASKELL__ >= 910
     maybeType = "GHC.Internal.Maybe.Maybe"
+    hGetBufSome1 = "GHC.Internal.IO.Handle.Text.hGetBufSome1"
     showClass = "GHC.Internal.Show.Show"
     eitherType = "GHC.Internal.Data.Either.Either"
     srcNotesClass =
@@ -395,15 +432,17 @@ tests root =
             ++ " permits:"
         ]
     justNotes =
-        " at test/fixtures/SrcNotesLib.hs:11:1-30,"
-            ++ " test/fixtures/SrcNotes.hs:14:1-24"
+        " at " ++ fixturePath "SrcNotesLib" ++ ":11:1-30, "
+            ++ fixturePath "SrcNotes" ++ ":14:1-24"
     srcNoteClassLines =
-        [ ( "    " ++ showClass ++ " at test/fixtures/SrcNotesLib.hs:19:1-32,"
+        [ ( "    " ++ showClass ++ " at " ++ fixturePath "SrcNotesLib"
+                ++ ":19:1-32,"
           , ""
           )
         ]
 #else
     maybeType = "GHC.Maybe.Maybe"
+    hGetBufSome1 = "GHC.IO.Handle.Text.hGetBufSome1"
     showClass = "GHC.Show.Show"
     eitherType = "Data.Either.Either"
     srcNotesClass = []

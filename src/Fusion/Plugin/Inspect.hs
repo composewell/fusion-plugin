@@ -30,20 +30,16 @@ import GHC.Utils.Panic (throwGhcExceptionIO, GhcException(ProgramError))
 import Panic (throwGhcExceptionIO, GhcException(ProgramError))
 #endif
 
--- Functions that a permitted function renames
+-- Functions that a permitted function renames. GHC.Plugins of older GHC
+-- versions exports them.
 #if MIN_VERSION_ghc(9,2,0)
 import GHC.Types.TyThing (TyThing(ATyCon), lookupId, lookupThing)
-#elif MIN_VERSION_ghc(9,0,0)
-import GHC.Driver.Types (TyThing(ATyCon), lookupId, lookupThing)
 #endif
 
--- Cold code
+-- Cold code. GHC.Plugins of older GHC versions exports exprIsDeadEnd, or
+-- exprIsBottom before GHC 9.0.
 #if MIN_VERSION_ghc(9,6,0)
 import GHC.Core.Opt.Arity (exprIsDeadEnd)
-#elif MIN_VERSION_ghc(9,0,0)
-import GHC.Core.Utils (exprIsDeadEnd)
-#else
-import CoreUtils (exprIsBottom)
 #endif
 
 -- Core size reporting
