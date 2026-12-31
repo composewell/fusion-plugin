@@ -163,6 +163,14 @@ jobs:
           - name: ci
             runner: ubuntu-latest
             command: cabal
+            ghc_version: 9.14.2
+            # WARNING! cannot use # comments inside pack_options.
+            #pack_options: >-
+            #  CABAL_PROJECT=cabal.project
+
+          - name: ci
+            runner: ubuntu-latest
+            command: cabal
             ghc_version: 9.14.1
             # WARNING! cannot use # comments inside pack_options.
             #pack_options: >-
@@ -231,6 +239,15 @@ jobs:
             runner: ubuntu-latest
             command: cabal
             ghc_version: 8.10.7
+
+          - name: ci
+            runner: windows-latest
+            command: cabal
+            ghc_version: 9.14.2
+            # WARNING! cannot use # comments inside pack_options.
+            # DISABLE_SDIST_BUILD for shorter paths on Windows
+            pack_options: >-
+              DISABLE_SDIST_BUILD="y"
 
           - name: ci
             runner: windows-latest
@@ -417,7 +434,8 @@ jobs:
               ARGS="$ARGS CABAL_BUILDDIR=\"/c/b\" WINVER=$WINVER"
               ARGS="$ARGS NUMBER_OF_PROCESSORS=$NUMBER_OF_PROCESSORS"
               ARGS="$ARGS PROCESSOR_IDENTIFIER=\"$PROCESSOR_IDENTIFIER\""
-              PATH_VAR="$PATH_VAR:/c/ghcup:/c/Program Files/7-Zip:/mingw64/bin"
+              # Git for Windows 2.56 moved /mingw64 to /ucrt64
+              PATH_VAR="$PATH_VAR:/c/ghcup:/c/Program Files/7-Zip:/ucrt64/bin:/mingw64/bin"
               ;;
           esac
           ARGS="$ARGS PATH=\"$PATH_VAR\""
