@@ -348,8 +348,6 @@ tests root =
             ++ " remove): [Callees.useAny]"
         ]
 
-    hGetBufSome1 = "GHC.Internal.IO.Handle.Text.hGetBufSome1"
-
     readMutVar =
         "; at the calls to " ++ primModule ++ ".readMutVar#: [" ++ intType
             ++ "]"
@@ -388,6 +386,7 @@ tests root =
 #endif
 #if __GLASGOW_HASKELL__ >= 910
     maybeType = "GHC.Internal.Maybe.Maybe"
+    hGetBufSome1 = "GHC.Internal.IO.Handle.Text.hGetBufSome1"
     showClass = "GHC.Internal.Show.Show"
     eitherType = "GHC.Internal.Data.Either.Either"
     srcNotesClass =
@@ -404,6 +403,7 @@ tests root =
         ]
 #else
     maybeType = "GHC.Maybe.Maybe"
+    hGetBufSome1 = "GHC.IO.Handle.Text.hGetBufSome1"
     showClass = "GHC.Show.Show"
     eitherType = "Data.Either.Either"
     srcNotesClass = []
