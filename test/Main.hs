@@ -206,6 +206,17 @@ tests root =
     , ( "With verbose=2 a redundant entry for the result is explained"
       , expectLines boundaryLines <$> run "Boundary" ["verbose=2"]
       )
+    , ( "With -g1 and verbose=2 the permitted hits show their source notes"
+      , do
+            lib <- compile (root </> "G1") NoPlugin ["-g1"] "SrcNotesLib"
+            res <-
+                compile (root </> "G1") (Plugin ["verbose=2"]) ["-g1"]
+                    "SrcNotes"
+            return
+                $ expectMessages [] lib
+                    ++ expectMessages srcNotes res
+                    ++ expectLines srcNoteLines res
+      )
     ]
 
     where
@@ -258,6 +269,8 @@ tests root =
         , "explained: " ++ maybeType ++ " " ++ notReported
         , "explained: Explain.Big " ++ notReported
         , "explained: " ++ charType ++ " does not occur in the Core"
+        , "explained: the PermitConstructions entry " ++ intType
+            ++ " permits:"
         , "explained: redundant PermitTypeClasses entries (safe to"
             ++ " remove): [" ++ showClass ++ ", " ++ eqClass ++ "]"
         , "explained: " ++ showClass ++ " occurs only in cold code"
@@ -269,7 +282,22 @@ tests root =
     explainLines =
         [ ("    nullary construction: ", ": Nothing :: " ++ maybeType)
         , ("    in cold code: ", ": Big :: Explain.Big")
+        , ("    ", ": I# :: " ++ intType)
         ]
+
+    -- GHC before 9.10 has no source notes for the plugin (see
+    -- 'tickSrcSpan'), so the plugin does not print the class.
+    srcNotes =
+        [ "Check unfused (final)..."
+        , "viaLib: the PermitConstructions entry " ++ maybeType
+            ++ " permits:"
+        ]
+            ++ srcNotesClass
+
+    srcNoteLines =
+        [ ("    ", ": Just :: " ++ maybeType ++ justNotes)
+        ]
+            ++ srcNoteClassLines
 
     synonym =
         [ "forceAlias: found forbidden pattern matches at the calls to"
@@ -362,10 +390,25 @@ tests root =
     maybeType = "GHC.Internal.Maybe.Maybe"
     showClass = "GHC.Internal.Show.Show"
     eitherType = "GHC.Internal.Data.Either.Either"
+    srcNotesClass =
+        [ "viaClass: the PermitTypeClasses entry " ++ showClass
+            ++ " permits:"
+        ]
+    justNotes =
+        " at test/fixtures/SrcNotesLib.hs:11:1-30,"
+            ++ " test/fixtures/SrcNotes.hs:14:1-24"
+    srcNoteClassLines =
+        [ ( "    " ++ showClass ++ " at test/fixtures/SrcNotesLib.hs:19:1-32,"
+          , ""
+          )
+        ]
 #else
     maybeType = "GHC.Maybe.Maybe"
     showClass = "GHC.Show.Show"
     eitherType = "Data.Either.Either"
+    srcNotesClass = []
+    justNotes = ""
+    srcNoteClassLines = []
 #endif
 
     consumedVar =
