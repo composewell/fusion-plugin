@@ -133,8 +133,9 @@ The whole system reduces to five simple rules:
 * By default unboxed types are implicitly in the permitted list. The
   `inspect-unboxed` plugin option means **unboxed types are no longer
   implicitly permitted**.
-* A `Permit...` annotation **does not report the hits that cost nothing at
-  run time**, except the hits on `Fuse` annotated types. See below.
+* A `Permit...` annotation **does not report the occurrences that cost
+  nothing at run time**, except the occurrences of `Fuse` annotated types.
+  See below.
 
 ### Forbidding Only Selected Types
 
@@ -225,13 +226,14 @@ A `Fuse` annotated type at a permitted call is still reported, because a
 match on the `Step` that a step function returns is the usual way that
 fusion fails.
 
-The report lists the hits at the calls to each function that a `Permit...`
-list can name separately, so that you can see which call causes them:
+The report lists the occurrences at the calls to each function that a
+`Permit...` list can name separately, so that you can see which call causes
+them:
 ```
 fusion-plugin: f: found forbidden constructions [M.T]; at the calls to N.g: [GHC.Types.Int]
 ```
-If no hit is at a call to a permitted function, the function is reported
-as a redundant entry.
+If there is no occurrence at a call to a permitted function, the function is
+reported as a redundant entry.
 
 ### Names and Annotations that are Errors
 
@@ -271,10 +273,10 @@ list to allow them, forbidden list is not affected by this option.
 ghc-options: -fplugin-opt=Fusion.Plugin:inspect-unboxed
 ```
 
-### Hits that Cost Nothing at Run Time
+### Occurrences that Cost Nothing at Run Time
 
-A `Permit...` annotation does not report the following hits, so they need
-no entries in the permitted list:
+A `Permit...` annotation does not report the following occurrences, so they
+need no entries in the permitted list:
 
 * Everything in cold code. Cold code runs at most once before the
   computation ends, for example a call to `error` or `throwIO`, together
@@ -309,14 +311,14 @@ A `Fuse` annotated type is reported even in these cases, and a
 
 Because of these rules, an entry can be redundant although its type occurs
 in the Core. With `verbose=2` and above, the plugin says why each redundant
-entry is redundant. Either the type does not occur in the Core, or it
-occurs only in hits that the plugin does not report. These are the hits
-that cost nothing at run time, and the matches on the arguments and the
-constructions of the result of the binding itself, which are reported only
-with `inspect-boundaries`. In the second case, the plugin lists these hits
+entry is redundant. Either the type does not occur in the Core, or it occurs
+only where the plugin does not report it. These are the occurrences that cost
+nothing at run time, and the matches on the arguments and the constructions
+of the result of the binding itself, which are reported only with
+`inspect-boundaries`. In the second case, the plugin lists these occurrences
 with the reason that each is not reported:
 ```
-fusion-plugin: f: GHC.Internal.Maybe.Maybe occurs only in hits that are not reported:
+fusion-plugin: f: GHC.Internal.Maybe.Maybe occurs only where it is not reported:
     nullary construction: lvl_s3gX: Nothing :: GHC.Internal.Maybe.Maybe
     in cold code: $wlvl_s3iC: Just :: GHC.Internal.Maybe.Maybe
     at the boundary of the binding: $wf_s3lj: Just :: GHC.Internal.Maybe.Maybe
@@ -325,20 +327,21 @@ For a redundant type class, the plugin says whether it occurs in cold code.
 
 ### Finding the code that needs an entry
 
-With `verbose=2` and above, the plugin also lists the hits that each entry
-of a Permit list permits. For a function entry, these are the hits at the
-calls to the function:
+With `verbose=2` and above, the plugin also lists the occurrences that each
+entry of a Permit list permits. For a function entry, these are the
+occurrences at the calls to the function:
 ```
 fusion-plugin: f: the PermitConstructions entry GHC.Internal.Maybe.Maybe permits:
     $wf_s3df: Just :: GHC.Internal.Maybe.Maybe
 ```
-The path of binder names shows where the hit is in the Core of the binding.
-However, it does not show which inlined function produced the hit. To see
+The path of binder names shows where the occurrence is in the Core of the
+binding. However, it does not show which inlined function produced the
+occurrence. To see
 that, compile the module with `-g1`, and also the libraries whose code is
 inlined into it, for example with `ghc-options: -g1` for these packages in
 `cabal.project`. GHC then keeps source notes in the Core, also in the code
 that it inlines from another module, and the plugin prints their spans after
-each hit, innermost first:
+each occurrence, innermost first:
 ```
     $wf_s3df: Just :: GHC.Internal.Maybe.Maybe at src/Lib.hs:11:1-30, src/F.hs:14:1-24
 ```
@@ -346,7 +349,8 @@ For a type class, the plugin prints the spans of the places where its
 dictionary occurs. The source notes need GHC 9.10 or later.
 
 GHC moves and merges the source notes, so the innermost span is not always
-the code that produced the hit, and a span can cover a whole definition.
+the code that produced the occurrence, and a span can cover a whole
+definition.
 Use `-g1` only to find the code. The annotations follow the Core of the
 build without it.
 
@@ -377,7 +381,8 @@ function2 :: ...
 If any of the permitted type classes is not actually found in the binding, a
 warning is emitted so that stale entries can be removed from the list. With
 `PermitTypeClasses`, the classes in cold code are not reported, see
-[Hits that Cost Nothing at Run Time](#hits-that-cost-nothing-at-run-time).
+[Occurrences that Cost Nothing at Run
+Time](#occurrences-that-cost-nothing-at-run-time).
 
 ### Inspecting Core Size of a Function
 

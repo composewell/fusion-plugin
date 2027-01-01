@@ -1790,7 +1790,7 @@ reportInspected
            then putMsgS $ start ++ " does not occur in the Core"
            else do
                 putMsgS $ start
-                    ++ " occurs only in hits that are not reported:"
+                    ++ " occurs only where it is not reported:"
                 putMsgS $ DL.intercalate "\n" $ DL.nub $ map showHit ofType
 
     -- Returns 'True' if any consumed-but-not-constructed fusible type was
