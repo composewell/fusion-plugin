@@ -153,7 +153,7 @@ since version test@(name, _)
 
 tests :: FilePath -> [Test]
 tests root =
-    [ ( "Fuse and FuseTypes eliminate the types"
+    [ ( "Fuse and AddFuse eliminate the types"
       , expectMessages [] <$> run "Fused" ["werror"]
       )
     , since 900
@@ -162,8 +162,9 @@ tests root =
               <$> run "Fused" ["werror", "fuse-ignore"]
         )
     , since 900
-        ( "NoFuse and NoFuseTypes keep the types"
-        , expectFailure "noFuse: found forbidden" <$> run "Unfused" ["werror"]
+        ( "FuseOnly [] and IgnoreFuse keep the types"
+        , expectFailure "fuseNothing: found forbidden"
+              <$> run "Unfused" ["werror"]
         )
     , since 900
         ( "Violations do not fail the build without werror"
@@ -181,6 +182,18 @@ tests root =
         ( "A function name in a Permit list stands for the function it wraps"
         , expectMessages wrapper <$> run "Wrapper" []
         )
+    , ( "A type listed twice in IgnoreFuse is an error"
+      , expectFailure "lists Types.Sum more than once in its IgnoreFuse"
+            <$> run "BadFuseDuplicate" []
+      )
+    , ( "An AddFuse annotation without any types is an error"
+      , expectFailure "has an AddFuse annotation without any types"
+            <$> run "BadFuseEmpty" []
+      )
+    , ( "Two ModifyFuse annotations on one binding are an error"
+      , expectFailure "has more than one ModifyFuse annotation"
+            <$> run "BadFuseTwo" []
+      )
     , ( "A data constructor name in a Permit list is an error"
       , expectFailure "lists data constructor(s)" <$> run "BadName" []
       )
@@ -266,10 +279,12 @@ tests root =
     run name popts = compile (root </> "O1") (Plugin popts) [] name
 
     unfused =
-        [ "noFuse: found forbidden constructions [Types.Sum]"
-        , "noFuse: " ++ consumedVar
-        , "noFuseTypes: found forbidden constructions [Types.Sum]"
-        , "noFuseTypes: " ++ consumedVar
+        [ "fuseNothing: found forbidden constructions [Types.Sum]"
+        , "fuseNothing: " ++ consumedVar
+        , "ignoreFuse: found forbidden constructions [Types.Sum]"
+        , "ignoreFuse: " ++ consumedVar
+        , "onlyLocal: found forbidden constructions [Types.Sum]"
+        , "onlyLocal: " ++ consumedVar
         , "notFusible: found forbidden constructions [Unfused.Local]"
         ]
 

@@ -64,60 +64,41 @@ stream pipelines using the `Fuse` annotation. All the functions where these
 data types appear are liable to be force inlined by the plugin to make the
 types fuse.
 
-### Enabling Fusion within a Function
+### Changing Fusion within a Function
 
 `Fuse` marks a type as fusible everywhere it is used. Sometimes a type should
-drive fusion only inside one particular function and must not force inlining
-wherever else it happens to be used. For that, annotate the *binding* (not the
-type) with `FuseTypes` from `Fusion.Plugin.Types`. The listed types then behave
-exactly as if they carried a `Fuse` annotation, but only while inlining inside
-that one binding:
+drive fusion only inside one particular function, or a type that is annotated
+with `Fuse` must not force inlining inside one particular function. For that,
+annotate the *binding* (not the type) with a `ModifyFuse` annotation from
+`Fusion.Plugin.Types`. It applies only while inlining inside that binding, and
+it has three alternatives:
+
+* `AddFuse [''T]`: `T` behaves as if it were annotated with `Fuse`.
+* `IgnoreFuse [''T]`: `T` behaves as if it were not annotated with `Fuse`.
+* `FuseOnly [''T]`: `T` is the only type that drives fusion. `FuseOnly []`
+  disables the forced inlining altogether.
 
 ```haskell
 {-# LANGUAGE TemplateHaskellQuotes #-}
 
-import Fusion.Plugin.Types (FuseTypes(..))
+import Fusion.Plugin.Types (ModifyFuse(..))
 
-{-# ANN function (FuseTypes [''Step, ''Maybe]) #-}
-function :: ...
+{-# ANN function1 (AddFuse [''Local]) #-}
+{-# ANN function2 (IgnoreFuse [''Step]) #-}
+{-# ANN function3 (FuseOnly [''Local]) #-}
+{-# ANN function4 (FuseOnly []) #-}
 ```
+
+`AddFuse` and `IgnoreFuse` start from the `Fuse` types of the module, like a
+`Forbid...` list of the inspection annotations. However, `FuseOnly` starts
+from no types, like a `Permit...` list. A binding can have only one
+`ModifyFuse` annotation. A type listed more than once, or an empty `AddFuse`
+or `IgnoreFuse` list, is a compile error.
 
 Type references are TH `Name`s (`''Step`), so a typo or a stale reference to a
 renamed type is a compile error rather than a silently-ignored annotation.
 Using `''Foo` requires `{-# LANGUAGE TemplateHaskellQuotes #-}` (or the heavier
 `TemplateHaskell`) in the annotated module.
-
-### Disabling Fusion within a Function
-
-`NoFuseTypes` is the inverse of `Fuse`/`FuseTypes`. Sometimes a type should
-drive fusion in general (via a module-wide `Fuse` annotation) but must *not*
-force inlining inside one particular function. Annotate that *binding* with
-`NoFuseTypes` from `Fusion.Plugin.Types`: the listed types then behave as if
-they carried no `Fuse` annotation, disabling the forced inlining they would
-otherwise drive, but only while inlining inside that one binding. Fusion of
-those types everywhere else in the module is unaffected:
-
-```haskell
-{-# LANGUAGE TemplateHaskellQuotes #-}
-
-import Fusion.Plugin.Types (NoFuseTypes(..))
-
-{-# ANN function (NoFuseTypes [''Step, ''Maybe]) #-}
-function :: ...
-```
-
-`NoFuse` is the blanket form of `NoFuseTypes`: instead of listing types,
-annotate the *binding* with `NoFuse` from `Fusion.Plugin.Types` to disable
-forced inlining for that binding altogether, regardless of which types are
-involved. This overrides any module-wide `Fuse` annotation and any
-`FuseTypes`/`NoFuseTypes` on the same binding:
-
-```haskell
-import Fusion.Plugin.Types (NoFuse(..))
-
-{-# ANN function NoFuse #-}
-function :: ...
-```
 
 ## Annotations to Verify Fusion
 
