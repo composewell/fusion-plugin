@@ -2176,7 +2176,7 @@ failOnUnmatchedAnns dflags pkgName modName allTopBinds allBinds anns = do
         (\k ->
             putMsgS $ "fusion-plugin: " ++ k
                 ++ ": annotated but no such binding in " ++ modName
-                ++ " (inlined away -- try NOINLINE or NoFuseTypes on it).")
+                ++ " (inlined away -- try NOINLINE or IgnoreFuse on it).")
         unmatched
     when (not (null unmatched)) $ do
         -- Dump whatever Core we do have before failing: the annotated binding

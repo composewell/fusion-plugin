@@ -1,11 +1,9 @@
 ## Unreleased
 
-* Add the following fusion annotations:
-  * `FuseTypes`: mark specified types fusible within a specific binding.
-  * `NoFuseTypes`: disable `Fuse` annotations on the specified types
-    within a specific binding.
-  * `NoFuse`: disable forced inlining within a specific binding
-    altogether, irrespective of type.
+* Add the `ModifyFuse` annotation to change the fusible types within a
+  specific binding: add types to the `Fuse` types of the module (`AddFuse`),
+  remove types from them (`IgnoreFuse`), or list all the fusible types
+  (`FuseOnly`).
 * Add the following type inspection annotations:
   * `InspectPatternMatches`: Forbid or permit pattern-matching (scrutinizing)
     of given types within a binding.

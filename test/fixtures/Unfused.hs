@@ -6,20 +6,20 @@ module Unfused where
 import Fusion.Plugin.Types
 import Types
 
-{-# ANN noFuse NoFuse #-}
-{-# ANN noFuse (ForbidConstructions [''Sum]) #-}
-noFuse :: Int -> Int -> Int
-noFuse x y = consume (Sum1 x y) + consume (Sum2 y) + consume (Sum1 y x)
+{-# ANN fuseNothing (FuseOnly []) #-}
+{-# ANN fuseNothing (ForbidConstructions [''Sum]) #-}
+fuseNothing :: Int -> Int -> Int
+fuseNothing x y = consume (Sum1 x y) + consume (Sum2 y) + consume (Sum1 y x)
 
     where
 
     consume (Sum1 a b) = sum [a..b] * product [b..a] + sum [a..x]
     consume (Sum2 a) = product [a..x] * sum [y..a] + product [a..y]
 
-{-# ANN noFuseTypes (NoFuseTypes [''Sum]) #-}
-{-# ANN noFuseTypes (ForbidConstructions [''Sum]) #-}
-noFuseTypes :: Int -> Int -> Int
-noFuseTypes x y = consume (Sum1 x y) + consume (Sum2 y) + consume (Sum1 y x)
+{-# ANN ignoreFuse (IgnoreFuse [''Sum]) #-}
+{-# ANN ignoreFuse (ForbidConstructions [''Sum]) #-}
+ignoreFuse :: Int -> Int -> Int
+ignoreFuse x y = consume (Sum1 x y) + consume (Sum2 y) + consume (Sum1 y x)
 
     where
 
@@ -28,7 +28,7 @@ noFuseTypes x y = consume (Sum1 x y) + consume (Sum2 y) + consume (Sum1 y x)
 
 data Local = Local1 Int Int | Local2 Int
 
--- The type is not annotated, and there is no FuseTypes annotation.
+-- The type is not annotated, and there is no AddFuse annotation.
 {-# ANN notFusible (ForbidConstructions [''Local]) #-}
 notFusible :: Int -> Int -> Int
 notFusible x y =
@@ -38,3 +38,20 @@ notFusible x y =
 
     consume (Local1 a b) = sum [a..b] * product [b..a] + sum [a..x]
     consume (Local2 a) = product [a..x] * sum [y..a] + product [a..y]
+
+-- FuseOnly does not use the Fuse annotation of Sum, so only Local is
+-- eliminated.
+{-# ANN onlyLocal (FuseOnly [''Local]) #-}
+{-# ANN onlyLocal (ForbidConstructions [''Sum, ''Local]) #-}
+onlyLocal :: Int -> Int -> Int
+onlyLocal x y =
+    consume (Sum1 x y) + consume (Sum2 y) + consume (Sum1 y x)
+        + consumeL (Local1 x y) + consumeL (Local2 y) + consumeL (Local1 y x)
+
+    where
+
+    consume (Sum1 a b) = sum [a..b] * product [b..a] + sum [a..x]
+    consume (Sum2 a) = product [a..x] * sum [y..a] + product [a..y]
+
+    consumeL (Local1 a b) = sum [a..b] * product [b..a] + sum [a..y]
+    consumeL (Local2 a) = product [a..y] * sum [x..a] + product [a..x]
