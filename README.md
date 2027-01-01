@@ -431,6 +431,28 @@ that add this package to the `build-depends` in the cabal file of the
 package to be compiled and use the following ghc options:
 `ghc-options: -O2 -fplugin=Fusion.Plugin`
 
+## What the Plugin Reports
+
+The plugin prints these messages. Only the first two can fail the build:
+
+* A violation of an inspection annotation, see [Annotations to Verify
+  Fusion](#annotations-to-verify-fusion). The build fails only with the
+  `werror` option, after all the violations of the module are reported.
+* An inspection annotation on a binding that is not in the final Core, for
+  example because GHC inlined it everywhere. This always fails the build. A
+  `NOINLINE` pragma keeps the binding.
+* A redundant entry of a `Permit...` list. This does not fail the build,
+  even with `werror`.
+* A note that a binding with an `InspectConstructions` annotation uses a
+  variable of a `Fuse` type. The binding does not construct the value, so
+  this is not a violation.
+* A `NOINLINE` pragma that prevents the plugin from inlining a binding that
+  constructs or matches a `Fuse` type. The plugin also dumps the Core of the
+  binding.
+* With `verbose=1`, the bindings that still construct or match a `Fuse` type.
+  The matches on the arguments of a function and the constructions of its
+  result are listed only with the `inspect-boundaries` option.
+
 ## Plugin options
 
 ### Finding fusion violations
