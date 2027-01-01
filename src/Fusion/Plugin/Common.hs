@@ -198,7 +198,7 @@ data Options = Options
     , optionsInspectFused :: Bool
     , optionsInspectUnboxed :: Bool
     , optionsInspectBoundaries :: Bool
-    , optionsFuseIgnore :: Bool
+    , optionsIgnoreFuse :: Bool
     } deriving Show
 
 -- | The type constructor that a hit reports: the data family for the

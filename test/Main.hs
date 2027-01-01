@@ -157,9 +157,9 @@ tests root =
       , expectMessages [] <$> run "Fused" ["werror"]
       )
     , since 900
-        ( "The types are not eliminated with fuse-ignore"
+        ( "The types are not eliminated with ignore-fuse"
         , expectFailure "fused: found forbidden"
-              <$> run "Fused" ["werror", "fuse-ignore"]
+              <$> run "Fused" ["werror", "ignore-fuse"]
         )
     , since 900
         ( "FuseOnly [] and IgnoreFuse keep the types"

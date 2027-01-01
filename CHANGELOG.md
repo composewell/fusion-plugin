@@ -29,6 +29,8 @@
     binding to a file.
   * `csv-append`: append to the `core-sizes.csv` files (a header row plus
     the run's rows) instead of truncating them on each compilation.
+  * `ignore-fuse`: ignore the `Fuse` and `ModifyFuse` annotations, so that
+    the plugin does not force inlining, but still reports the violations.
 
 Bug fixes:
 * Fix the `dump-core` CLI option which stopped working on GHC-9.6 and
