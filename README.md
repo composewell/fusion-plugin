@@ -232,7 +232,11 @@ function, such as `$whGetBuf`, counts as the function. GHC defines many IO
 functions as a cast of a generated function, for example `hGetBufSome` as a
 cast of `hGetBufSome1`, and the callers call the generated function. Naming
 `'hGetBufSome` also allows the calls to `hGetBufSome1`, and the report
-shows the generated name. The other code of
+shows the generated name. In the same way, a function of another module
+whose definition only calls another function and returns its result stands
+for that function too. For example, `hPutBuf` is a cast of `hPutBuf1`,
+which only calls `hPutBuf2`, so naming `'hPutBuf` also allows the calls to
+`hPutBuf2`. The other code of
 the binding is inspected as before, so `''FlattenState` is a type that
 does not fuse, and `'hGetBuf` is a call that is not inlined.
 
