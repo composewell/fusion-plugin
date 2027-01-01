@@ -472,6 +472,14 @@ The plugin prints these messages. Only the first two can fail the build:
 * A `NOINLINE` pragma that prevents the plugin from inlining a binding that
   constructs or matches a `Fuse` type. The plugin also dumps the Core of the
   binding.
+* A note that a top-level binding of the module, or an imported function that
+  it uses, consumes or returns a `Fuse` type but has no `INLINE` or
+  `INLINABLE` pragma. A type that contains a `Fuse` type is also reported.
+  Recursive bindings and bindings marked `NOINLINE` or `OPAQUE` are not
+  reported, but imported functions are reported in both cases. For an
+  imported function, the note says whether GHC can still inline it. A
+  `ModifyFuse` annotation changes the types that are reported for the
+  binding. The notes are not printed with the `ignore-fuse` option.
 * With `verbose=1`, the bindings that still construct or match a `Fuse` type.
   The matches on the arguments of a function and the constructions of its
   result are listed only with the `inspect-boundaries` option.
