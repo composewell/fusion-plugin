@@ -33,6 +33,12 @@ import GHC.Plugins
 import GhcPlugins
 #endif
 
+#if MIN_VERSION_ghc(9,0,0) && !MIN_VERSION_ghc(9,2,0)
+import GHC.Utils.Panic (throwGhcExceptionIO, GhcException(ProgramError))
+#elif !MIN_VERSION_ghc(9,0,0)
+import Panic (throwGhcExceptionIO, GhcException(ProgramError))
+#endif
+
 import Fusion.Plugin.Types
 
 import Fusion.Plugin.Common
