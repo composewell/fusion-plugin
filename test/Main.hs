@@ -334,7 +334,7 @@ tests root =
         , "explained: " ++ eqClass ++ " does not occur in the Core"
         ]
 
-    notReported = "occurs only in hits that are not reported:"
+    notReported = "occurs only where it is not reported:"
 
     explainLines =
         [ ("    nullary construction: ", ": Nothing :: " ++ maybeType)
