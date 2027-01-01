@@ -1,6 +1,6 @@
 {-# LANGUAGE TemplateHaskellQuotes #-}
 
--- | Function names in the Permit lists.
+-- | PermitCalls annotations.
 module Callees where
 
 import Data.IORef (IORef, readIORef)
@@ -51,7 +51,8 @@ ioCall ref n = do
         Just x -> return (x + 1)
         Nothing -> return 0
 
-{-# ANN ioCallPermitted (PermitPatternMatches ['lookupRef]) #-}
+{-# ANN ioCallPermitted (PermitPatternMatches []) #-}
+{-# ANN ioCallPermitted (PermitCalls ['lookupRef]) #-}
 ioCallPermitted :: IORef Int -> Int -> IO Int
 ioCallPermitted ref n = do
     r <- lookupRef ref n
@@ -60,31 +61,35 @@ ioCallPermitted ref n = do
         Nothing -> return 1
 
 -- The Int is a field of the Just passed to useMaybe.
-{-# ANN pureCall (PermitConstructions ['useMaybe]) #-}
+{-# ANN pureCall (PermitConstructions []) #-}
+{-# ANN pureCall (PermitCalls ['useMaybe]) #-}
 pureCall :: Int -> Int
 pureCall n = useMaybe (Just (n + 1))
 
 -- The Just is passed to the worker of sumPair.
-{-# ANN workerCall (PermitConstructions ['sumPair]) #-}
+{-# ANN workerCall (PermitConstructions []) #-}
+{-# ANN workerCall (PermitCalls ['sumPair]) #-}
 workerCall :: Int -> Int
 workerCall n = sumPair (n, n) (Just n)
 
 -- m is passed only to useMaybe2.
-{-# ANN letBound (PermitConstructions ['useMaybe2]) #-}
+{-# ANN letBound (PermitConstructions []) #-}
+{-# ANN letBound (PermitCalls ['useMaybe2]) #-}
 letBound :: Int -> Int
 letBound n =
     let m = Just (n * 2)
     in useMaybe2 m 1 + useMaybe2 m 2
 
 -- The code calls hGetBufSome1, which hGetBufSome renames with a cast.
-{-# ANN readHandle (PermitConstructions ['hGetBufSome]) #-}
-{-# ANN readHandle (PermitPatternMatches ['hGetBufSome]) #-}
+{-# ANN readHandle (PermitConstructions []) #-}
+{-# ANN readHandle (PermitPatternMatches []) #-}
+{-# ANN readHandle (PermitCalls ['hGetBufSome]) #-}
 readHandle :: Handle -> Ptr Word8 -> Int -> IO Int
 readHandle h buf n = do
     k <- hGetBufSome h buf (n + 1)
     return (k + n)
 
--- The same hits without the function in the Permit lists.
+-- The same hits without the PermitCalls annotation.
 {-# ANN readHandleForbidden (PermitConstructions []) #-}
 {-# ANN readHandleForbidden (PermitPatternMatches []) #-}
 readHandleForbidden :: Handle -> Ptr Word8 -> Int -> IO Int
@@ -93,10 +98,23 @@ readHandleForbidden h buf n = do
     return (k + n)
 
 -- Step has a Fuse annotation.
-{-# ANN fusibleCall (PermitConstructions ['useAny]) #-}
+{-# ANN fusibleCall (PermitConstructions []) #-}
+{-# ANN fusibleCall (PermitCalls ['useAny]) #-}
 fusibleCall :: Int -> Int
 fusibleCall n = useAny (Stop :: Step Int Int) * n
 
-{-# ANN staleFunction (PermitConstructions ['useAny]) #-}
+{-# ANN staleFunction (PermitConstructions []) #-}
+{-# ANN staleFunction (PermitCalls ['useAny]) #-}
 staleFunction :: Int -> Int
 staleFunction n = n * 3 + 1
+
+-- A Forbid list reports its types at the permitted calls too.
+{-# ANN forbidCall (ForbidConstructions [''Maybe]) #-}
+{-# ANN forbidCall (PermitCalls ['useMaybe]) #-}
+forbidCall :: Int -> Int
+forbidCall n = useMaybe (Just (n + 2))
+
+-- A PermitCalls annotation without a Permit list does not permit anything.
+{-# ANN callsOnly (PermitCalls ['useMaybe]) #-}
+callsOnly :: Int -> Int
+callsOnly n = useMaybe (Just (n + 3))

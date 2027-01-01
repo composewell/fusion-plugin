@@ -175,11 +175,11 @@ tests root =
         , expectMessages zeroCost <$> run "ZeroCost" []
         )
     , since 904
-        ( "Function names in Permit lists allow their call boundaries"
+        ( "PermitCalls allows the call boundaries of its functions"
         , expectMessages callees <$> run "Callees" []
         )
     , since 910
-        ( "A function name in a Permit list stands for the function it wraps"
+        ( "A function name in PermitCalls stands for the function it wraps"
         , expectMessages wrapper <$> run "Wrapper" []
         )
     , ( "A type listed twice in IgnoreFuse is an error"
@@ -204,6 +204,17 @@ tests root =
     , ( "A function name in a Forbid list is an error"
       , expectFailure "ForbidConstructions lists function(s)"
             <$> run "BadFunction" []
+      )
+    , ( "A function name in a Permit list is an error"
+      , expectFailure "PermitConstructions lists function(s)"
+            <$> run "BadPermitFunction" []
+      )
+    , ( "A type name in PermitCalls is an error"
+      , expectFailure "PermitCalls lists type(s)" <$> run "BadCallsType" []
+      )
+    , ( "A PermitCalls annotation without any function is an error"
+      , expectFailure "PermitCalls does not list any function"
+            <$> run "BadCallsEmpty" []
       )
     , ( "A type that is not a class in a type class list is an error"
       , expectFailure "PermitTypeClasses lists type(s) that are not classes"
@@ -401,8 +412,14 @@ tests root =
             ++ " to " ++ hGetBufSome1 ++ ": [" ++ intType ++ "]"
         , "readHandleForbidden: found forbidden pattern matches at the calls"
             ++ " to " ++ hGetBufSome1 ++ ": [" ++ intType ++ "]"
-        , "staleFunction: redundant PermitConstructions entries (safe to"
-            ++ " remove): [Callees.useAny]"
+        , "staleFunction: redundant PermitCalls entries (safe to remove):"
+            ++ " [Callees.useAny]"
+        , "forbidCall: found forbidden constructions at the calls to"
+            ++ " Callees.useMaybe: [" ++ maybeType ++ "]"
+        , "forbidCall: redundant PermitCalls entries (safe to remove):"
+            ++ " [Callees.useMaybe]"
+        , "callsOnly: redundant PermitCalls entries (safe to remove):"
+            ++ " [Callees.useMaybe]"
         ]
 
     wrapper =

@@ -202,38 +202,43 @@ the list.
 A call to a function that is not inlined boxes its arguments, and the
 caller matches on its boxed result. These types remain even when
 everything else fuses. To allow them, list the function, a value name with
-a single quote, in a `Permit...` list:
+a single quote, in a `PermitCalls` annotation:
 ```haskell
-{-# ANN function (PermitConstructions [''FlattenState, 'hGetBuf]) #-}
+{-# ANN function (PermitConstructions [''FlattenState]) #-}
+{-# ANN function (PermitCalls ['hGetBuf]) #-}
 ```
 
 A function in the list allows the constructions passed to the function,
 directly or as fields of a constructor, and the matches on its result,
-including the fields of the result. A worker or a specialization of the
-function, such as `$whGetBuf`, counts as the function. GHC defines many IO
-functions as a cast of a generated function, for example `hGetBufSome` as a
-cast of `hGetBufSome1`, and the callers call the generated function. Naming
-`'hGetBufSome` also allows the calls to `hGetBufSome1`, and the report
-shows the generated name. In the same way, a function of another module
-whose definition only calls another function and returns its result stands
-for that function too. For example, `hPutBuf` is a cast of `hPutBuf1`,
-which only calls `hPutBuf2`, so naming `'hPutBuf` also allows the calls to
-`hPutBuf2`. The other code of
-the binding is inspected as before, so `''FlattenState` is a type that
-does not fuse, and `'hGetBuf` is a call that is not inlined.
+including the fields of the result. The annotation applies to the
+`PermitPatternMatches` and `PermitConstructions` annotations of the
+binding. A `Forbid...` list reports only its types, and it reports them at
+the calls too, so `PermitCalls` does not change what it reports. A worker
+or a specialization of the function, such as `$whGetBuf`, counts as the
+function. GHC defines many IO functions as a cast of a generated function,
+for example `hGetBufSome` as a cast of `hGetBufSome1`, and the callers call
+the generated function. Naming `'hGetBufSome` also allows the calls to
+`hGetBufSome1`, and the report shows the generated name. In the same way, a
+function of another module whose definition only calls another function and
+returns its result stands for that function too. For example, `hPutBuf` is
+a cast of `hPutBuf1`, which only calls `hPutBuf2`, so naming `'hPutBuf`
+also allows the calls to `hPutBuf2`. The other code of the binding is
+inspected as before. So `''FlattenState` is a type that does not fuse, and
+`'hGetBuf` is a call that is not inlined.
 
 A `Fuse` annotated type at a permitted call is still reported, because a
 match on the `Step` that a step function returns is the usual way that
 fusion fails.
 
-The report lists the occurrences at the calls to each function that a
-`Permit...` list can name separately, so that you can see which call causes
+The report lists the occurrences at the calls to each function that
+`PermitCalls` can name separately, so that you can see which call causes
 them:
 ```
 fusion-plugin: f: found forbidden constructions [M.T]; at the calls to N.g: [GHC.Types.Int]
 ```
-If there is no occurrence at a call to a permitted function, the function is
-reported as a redundant entry.
+If there is no occurrence at a call to a permitted function, in pattern
+matches or in constructions, the function is reported as a redundant entry.
+So on a binding without a Permit list, all the functions are redundant.
 
 ### Names and Annotations that are Errors
 
@@ -243,7 +248,9 @@ following names are errors:
 
 * a data constructor, such as `'I#`, in any list. List the type, such as
   `''Int`, instead;
-* a function in a `Forbid...` list or in a type class list;
+* a function in a `Forbid...` or `Permit...` list. List it in a
+  `PermitCalls` annotation instead;
+* a data constructor or a type in a `PermitCalls` annotation;
 * a type synonym or a type family, such as `''String`. The report names
   the type that it stands for, for example a `case` on a `String` value is
   reported as a match on `[]`. List that type, such as `''[]`;
@@ -258,7 +265,8 @@ A data family, on the other hand, matches the constructors of all of its
 instances.
 
 An inspection annotation on the module or on a type is also an error,
-because the plugin inspects only top-level bindings.
+because the plugin inspects only top-level bindings. So is a `PermitCalls`
+annotation without any function.
 
 ### Including Unboxed Types in the Inspection
 
@@ -328,8 +336,8 @@ For a redundant type class, the plugin says whether it occurs in cold code.
 ### Finding the code that needs an entry
 
 With `verbose=2` and above, the plugin also lists the occurrences that each
-entry of a Permit list permits. For a function entry, these are the
-occurrences at the calls to the function:
+entry of a Permit list permits. For an entry of `PermitCalls`, these are
+the occurrences at the calls to the function:
 ```
 fusion-plugin: f: the PermitConstructions entry GHC.Internal.Maybe.Maybe permits:
     $wf_s3df: Just :: GHC.Internal.Maybe.Maybe
