@@ -92,6 +92,7 @@ import Fusion.Plugin.Common
 #define INSPECT_CLASSES_FM Map.Map String InspectTypeClasses
 #define MAX_CORE_SIZE_FM Map.Map String MaxCoreSize
 #define DUMP_CORE_FM Map.Map String DumpCore
+#define PERMIT_CALLS_FM Map.Map String PermitCalls
 
 #if MIN_VERSION_ghc(8,6,0)
 
@@ -1322,9 +1323,6 @@ data NormInspect = NormInspect
     , niExplicit    :: [Name]
     -- ^ Types the directive names explicitly (the forbid list for a "forbid"
     -- directive, the allow list for a "permit" one).
-    , niFunctions   :: [Name]
-    -- ^ The functions in the allow list of a "permit" directive. The hits at
-    -- the call boundaries of these functions are allowed (see 'CallEnv').
     , niPosition    :: Context -> Bool
     -- ^ Position filter: keep only scrutinizing or only constructing hits.
     , niPermit      :: Maybe (String, [TH.Name])
@@ -1336,21 +1334,19 @@ data NormInspect = NormInspect
     -- ^ The directive rendered for the detailed report banner.
     }
 
--- | Throw an exception if a list names a data constructor, or a function when
--- the list does not accept functions. Such a name would match nothing, so the
--- list would not forbid or permit what the reader expects. The arguments are
--- the name of the annotated binder, the annotation, whether the list accepts
--- function names, and the names of the list.
-checkNames :: String -> String -> Bool -> [Name] -> CoreM ()
-checkNames bndrName label acceptFunctions names = do
+-- | Throw an exception if a list names a data constructor or a function. Such
+-- a name would match nothing, so the list would not forbid or permit what the
+-- reader expects. The arguments are the name of the annotated binder, the
+-- annotation and the names of the list.
+checkNames :: String -> String -> [Name] -> CoreM ()
+checkNames bndrName label names = do
     rejectNames bndrName label "data constructor(s)"
         "list the type instead, for example ''Int, not 'I#."
         (filter isDataConName names)
-    unless acceptFunctions $
-        rejectNames bndrName label "function(s)"
-            ("only the Permit lists of pattern matches and constructions "
-                ++ "accept function names.")
-            (filter isVarName names)
+    rejectNames bndrName label "function(s)"
+        ("list the functions in a PermitCalls annotation, which permits "
+            ++ "the pattern matches and the constructions at their calls.")
+        (filter isVarName names)
 
 -- | Throw an exception for the names of a list that match nothing, if there
 -- are any. The arguments are the name of the annotated binder, the
@@ -1404,15 +1400,12 @@ lookupTyCons localTyCons names = do
 --
 -- The arguments are the type constructors of the current module, whether
 -- @inspect-unboxed@ is on, the name of the annotated binder, the annotation,
--- whether the list is a list of constructions, whether it accepts function
--- names, and the names of the list.
+-- whether the list is a list of constructions, and the names of the list.
 checkTypeNames
-    :: [TyCon] -> Bool -> String -> String -> Bool -> Bool -> [Name]
-    -> CoreM ()
+    :: [TyCon] -> Bool -> String -> String -> Bool -> [Name] -> CoreM ()
 checkTypeNames
-        localTyCons inspectUnboxed bndrName label constructions
-        acceptFunctions names = do
-    checkNames bndrName label acceptFunctions names
+        localTyCons inspectUnboxed bndrName label constructions names = do
+    checkNames bndrName label names
     found <-
         lookupTyCons localTyCons
             (filter (\n -> not (isVarName n || isDataConName n)) names)
@@ -1436,22 +1429,11 @@ checkTypeNames
 -- first argument is the type constructors of the current module.
 checkClassNames :: [TyCon] -> String -> String -> [Name] -> CoreM ()
 checkClassNames localTyCons bndrName label names = do
-    checkNames bndrName label False names
+    checkNames bndrName label names
     found <- lookupTyCons localTyCons names
     rejectNames bndrName label "type(s) that are not classes"
         "list a class, for example ''Num."
         [n | (n, tc) <- found, not (maybe False isClassTyCon tc)]
-
--- | Split the names of a Permit list into types and functions, after
--- 'checkTypeNames'.
-splitPermitted
-    :: [TyCon] -> Bool -> String -> String -> Bool -> [Name]
-    -> CoreM ([Name], [Name])
-splitPermitted
-        localTyCons inspectUnboxed bndrName label constructions names = do
-    checkTypeNames
-        localTyCons inspectUnboxed bndrName label constructions True names
-    return (filter (not . isVarName) names, filter isVarName names)
 
 -- | Normalize an 'InspectPatternMatches' directive. All of its constructors
 -- act on the scrutinizing (pattern-match) position.
@@ -1459,29 +1441,26 @@ normPatternMatches
     :: [TyCon] -> Bool -> String -> Bool -> UNIQ_FM -> InspectPatternMatches
     -> CoreM NormInspect
 normPatternMatches localTyCons inspectUnboxed bndrName inspectFused anns d = do
-    (interesting, excl, explicit, fns, permit, banner) <- case d of
+    (interesting, excl, explicit, permit, banner) <- case d of
         ForbidPatternMatches thNames -> do
             names <- resolveTHNames thNames
             checkTypeNames localTyCons inspectUnboxed bndrName
-                "ForbidPatternMatches" False False names
+                "ForbidPatternMatches" False names
             return
                 ( forbidding inspectFused anns names
                 , []
                 , names
-                , []
                 , Nothing
                 , "ForbidPatternMatches " ++ show thNames
                 )
         PermitPatternMatches thAllow -> do
-            (types, functions) <-
-                resolveTHNames thAllow
-                    >>= splitPermitted localTyCons inspectUnboxed bndrName
-                            "PermitPatternMatches" False
+            types <- resolveTHNames thAllow
+            checkTypeNames localTyCons inspectUnboxed bndrName
+                "PermitPatternMatches" False types
             return
                 ( const True
                 , types
                 , types
-                , functions
                 , Just ("PermitPatternMatches", thAllow)
                 , "PermitPatternMatches " ++ show thAllow
                 )
@@ -1489,7 +1468,6 @@ normPatternMatches localTyCons inspectUnboxed bndrName inspectFused anns d = do
         { niInteresting = interesting
         , niExclusion = excl
         , niExplicit = explicit
-        , niFunctions = fns
         , niPosition = isPatternMatch
         , niPermit = permit
         , niForbidLabel = "forbidden pattern matches"
@@ -1502,29 +1480,26 @@ normConstructions
     :: [TyCon] -> Bool -> String -> Bool -> UNIQ_FM -> InspectConstructions
     -> CoreM NormInspect
 normConstructions localTyCons inspectUnboxed bndrName inspectFused anns d = do
-    (interesting, excl, explicit, fns, permit, banner) <- case d of
+    (interesting, excl, explicit, permit, banner) <- case d of
         ForbidConstructions thNames -> do
             names <- resolveTHNames thNames
             checkTypeNames localTyCons inspectUnboxed bndrName
-                "ForbidConstructions" True False names
+                "ForbidConstructions" True names
             return
                 ( forbidding inspectFused anns names
                 , []
                 , names
-                , []
                 , Nothing
                 , "ForbidConstructions " ++ show thNames
                 )
         PermitConstructions thAllow -> do
-            (types, functions) <-
-                resolveTHNames thAllow
-                    >>= splitPermitted localTyCons inspectUnboxed bndrName
-                            "PermitConstructions" True
+            types <- resolveTHNames thAllow
+            checkTypeNames localTyCons inspectUnboxed bndrName
+                "PermitConstructions" True types
             return
                 ( const True
                 , types
                 , types
-                , functions
                 , Just ("PermitConstructions", thAllow)
                 , "PermitConstructions " ++ show thAllow
                 )
@@ -1532,7 +1507,6 @@ normConstructions localTyCons inspectUnboxed bndrName inspectFused anns d = do
         { niInteresting = interesting
         , niExclusion = excl
         , niExplicit = explicit
-        , niFunctions = fns
         , niPosition = isConstruction
         , niPermit = permit
         , niForbidLabel = "forbidden constructions"
@@ -1595,38 +1569,84 @@ consumedFusibleTyCons fuseAnns e0 =
 -- violation.
 reportInspected
     :: DynFlags -> ReportMode -> Bool -> Bool -> Bool -> [TyCon] -> UNIQ_FM
-    -> INSPECT_PM_FM -> INSPECT_CONSTR_FM
+    -> INSPECT_PM_FM -> INSPECT_CONSTR_FM -> PERMIT_CALLS_FM
     -> [(CoreBndr, CoreExpr)] -> CoreBind -> CoreM (Int, Bool)
 reportInspected
         dflags reportMode inspectFused inspectUnboxed inspectBoundaries
-        localTyCons anns pmAnns constrAnns allBinds (NonRec b _)
+        localTyCons anns pmAnns constrAnns callAnns allBinds (NonRec b _)
     | subsumedBySameName allBinds b = return (0, False)
     | otherwise = do
-        n1 <- maybe (return 0)
+        calls <- permitCalls (lookupBinderAnn b callAnns)
+        (n1, used1) <- maybe (return (0, []))
                 (\d ->
                     normPatternMatches localTyCons inspectUnboxed
                         (binderDisplayName b) inspectFused anns d
-                        >>= go)
+                        >>= go calls)
                 (lookupBinderAnn b pmAnns)
-        (n2, advised) <- maybe (return (0, False))
+        ((n2, used2), advised) <- maybe (return ((0, []), False))
                 (\d -> do
                     ni <- normConstructions localTyCons inspectUnboxed
                             (binderDisplayName b) inspectFused anns d
-                    r <- go ni
+                    r <- go calls ni
                     -- Advisory only: references to fusible values that fusion
                     -- would try to inline away. Not counted as a violation, but
                     -- the returned flag lets the caller dump the Core for it.
                     adv <- warnConsumedFusible ni
                     return (r, adv))
                 (lookupBinderAnn b constrAnns)
+        warnStaleCalls (filter (`notElem` (used1 ++ used2)) calls)
         return (n1 + n2, advised)
 
     where
 
-    go ni = do
+    bndrName = binderDisplayName b
+
+    isPermitPatternMatches (PermitPatternMatches _) = True
+    isPermitPatternMatches _ = False
+
+    isPermitConstructions (PermitConstructions _) = True
+    isPermitConstructions _ = False
+
+    -- The functions of the 'PermitCalls' annotation of the binding. Throw an
+    -- exception if the annotation would not permit anything.
+    permitCalls Nothing = return []
+    permitCalls (Just (PermitCalls thNames)) = do
+        names <- resolveTHNames thNames
+        let hint = "list a function, for example 'hGetBuf."
+            failWith problem =
+                liftIO $ throwGhcExceptionIO $ ProgramError $
+                    "fusion-plugin: " ++ bndrName ++ ": " ++ problem
+        when (null names) $
+            failWith "PermitCalls does not list any function."
+        rejectNames bndrName "PermitCalls" "data constructor(s)" hint
+            (filter isDataConName names)
+        rejectNames bndrName "PermitCalls" "type(s)" hint
+            (filter (\n -> not (isVarName n || isDataConName n)) names)
+        unless
+            (   any isPermitPatternMatches (lookupBinderAnn b pmAnns)
+             || any isPermitConstructions (lookupBinderAnn b constrAnns)) $
+            failWith $
+                "PermitCalls applies only to the PermitPatternMatches and "
+                    ++ "PermitConstructions annotations, and the binding "
+                    ++ "does not have any of them."
+        return names
+
+    -- Warn about the functions of the 'PermitCalls' annotation without any
+    -- hit at their calls, in pattern matches or in constructions.
+    warnStaleCalls stale =
+        unless (null stale) $
+            putMsgS $ "fusion-plugin: " ++ bndrName
+                ++ ": redundant PermitCalls entries (safe to remove): ["
+                ++ DL.intercalate ", " (map qualifiedName stale)
+                ++ "]"
+
+    -- Returns the number of violations, 0 or 1, and the functions of
+    -- 'calls' that have a hit at their calls. The functions apply only to a
+    -- Permit list.
+    go calls ni = do
         functions <-
             mapM (\n -> (,) n <$> permittedNames allBinds thisModule n)
-                (niFunctions ni)
+                (if isJust (niPermit ni) then calls else [])
         let isInteresting = niInteresting ni
             exclusion = niExclusion ni
             explicit = niExplicit ni
@@ -1687,12 +1707,12 @@ reportInspected
                 not (isFuseHit ctx)
                     && maybe False (\g -> any (isCallTo g) names)
                         (contextCallee ctx)
-        warnStalePermitted ni functions allHits (hitsWith False False False)
+        warnStalePermitted ni allHits (hitsWith False False False)
         case niPermit ni of
             Just (label, _) | isVerbose reportMode -> do
                 mapM_
                     (\(n, names) ->
-                        explainPermitted label n
+                        explainPermitted "PermitCalls" n
                             (filter (callsTo names) boxedHits))
                     functions
                 mapM_
@@ -1702,14 +1722,20 @@ reportInspected
                                 boxedHits))
                     explicit
             _ -> return ()
+        let callees = mapMaybe (contextCallee . snd) boxedHits
+            used =
+                [ n
+                | (n, names) <- functions
+                , or [isCallTo c m | c <- callees, m <- names]
+                ]
         if null results
-        then return 0
+        then return (0, used)
         else do
             case reportMode of
                 ReportSilent -> terse ni results
                 ReportWarn -> terse ni results
                 _ -> detailed ni results
-            return 1
+            return (1, used)
 
     thisModule = nameModule_maybe (getName b)
 
@@ -1725,12 +1751,11 @@ reportInspected
     -- binding, so that stale types can be pruned from the permit list. The
     -- predicate for these directives is @const True@, so 'allHits' holds
     -- every (allocating) type occurrence in the relevant position(s).
-    -- A permitted function is stale if no hit is at a call to it.
     -- With verbose=2 and above, the reason is printed for each stale type
     -- (see 'explainStale'). 'everyHit' holds the hits that are not left out
     -- as cold, as costing nothing at run time or as at the boundary of the
     -- binding.
-    warnStalePermitted ni functions allHits everyHit =
+    warnStalePermitted ni allHits everyHit =
         case niPermit ni of
             Nothing -> return ()
             Just (label, _) -> do
@@ -1738,16 +1763,7 @@ reportInspected
                         if inspectUnboxed then hs else keepBoxedOnly hs
                     hits = boxed allHits
                     present = mapMaybe (contextTyConName . snd) hits
-                    callees = mapMaybe (contextCallee . snd) hits
-                    staleTypes = filter (`notElem` present) (niExplicit ni)
-                    stale =
-                        staleTypes
-                            ++ [ n
-                               | (n, names) <- functions
-                               , not
-                                    (or [ isCallTo c m
-                                        | c <- callees, m <- names ])
-                               ]
+                    stale = filter (`notElem` present) (niExplicit ni)
                 unless (null stale) $
                     putMsgS $ "fusion-plugin: "
                             ++ binderDisplayName b
@@ -1756,7 +1772,7 @@ reportInspected
                             ++ DL.intercalate ", " (map qualifiedName stale)
                             ++ "]"
                 when (isVerbose reportMode) $
-                    mapM_ (explainStale (boxed everyHit)) staleTypes
+                    mapM_ (explainStale (boxed everyHit)) stale
 
     -- With verbose=2 and above, print the hits that an entry of a Permit
     -- list permits, with their source notes, so that the user can find the
@@ -1860,7 +1876,7 @@ reportInspected
             uniqBinders patternMatches showHitDetails
         showInfo b dflags reportMode "CONSTRUCT"
             uniqConstr constrs showHitDetails
-reportInspected _ _ _ _ _ _ _ _ _ _ (Rec _) =
+reportInspected _ _ _ _ _ _ _ _ _ _ _ (Rec _) =
     error "reportInspected: expecting only NonRec binders"
 
 -------------------------------------------------------------------------------
@@ -2156,6 +2172,7 @@ data InspectAnns = InspectAnns
     , iaClasses        :: INSPECT_CLASSES_FM
     , iaSizes          :: MAX_CORE_SIZE_FM
     , iaDumps          :: DUMP_CORE_FM
+    , iaCalls          :: PERMIT_CALLS_FM
     }
 
 -- binderAnnKeys is shared with lookupBinderAnn and this function so that both
@@ -2171,7 +2188,8 @@ failOnUnmatchedAnns dflags pkgName modName allTopBinds allBinds anns = do
             filter (`notElem` candidateKeys) $ DL.nub
                 ( Map.keys (iaPatternMatches anns)
                ++ Map.keys (iaConstructions anns) ++ Map.keys (iaClasses anns)
-               ++ Map.keys (iaSizes anns) ++ Map.keys (iaDumps anns) )
+               ++ Map.keys (iaSizes anns) ++ Map.keys (iaDumps anns)
+               ++ Map.keys (iaCalls anns) )
     mapM_
         (\k ->
             putMsgS $ "fusion-plugin: " ++ k
@@ -2208,15 +2226,19 @@ fusionReport mesg reportMode runInspect opts guts = do
     sizeAnns  <- getAnns "MaxCoreSize"
     dumpAnns  <- getAnns "DumpCore"
     classAnns <- getAnns "InspectTypeClasses"
+    callAnns  <- getAnns "PermitCalls"
     let inspectAnns = InspectAnns
             { iaPatternMatches = pmAnns
             , iaConstructions  = constrAnns
             , iaClasses        = classAnns
             , iaSizes          = sizeAnns
             , iaDumps          = dumpAnns
+            , iaCalls          = callAnns
             }
     let anyInspect =
-            runInspect && (not (Map.null pmAnns) || not (Map.null constrAnns))
+            runInspect
+                && (   not (Map.null pmAnns) || not (Map.null constrAnns)
+                    || not (Map.null callAnns))
         anyInspectClasses = runInspect && not (Map.null classAnns)
         anyMaxCoreSize = runInspect && not (Map.null sizeAnns)
         anyDumpCore = runInspect && not (Map.null dumpAnns)
@@ -2276,12 +2298,14 @@ fusionReport mesg reportMode runInspect opts guts = do
             classAnns = iaClasses iAnns
             sizeAnns  = iaSizes iAnns
             dumpAnns  = iaDumps iAnns
+            callAnns  = iaCalls iAnns
         (n1, advised) <- if runInspect
               then reportInspected
                        dflags reportMode (optionsInspectFused opts)
                        (optionsInspectUnboxed opts)
                        (optionsInspectBoundaries opts)
-                       (mg_tcs guts) anns pmAnns constrAnns allBinds bind
+                       (mg_tcs guts) anns pmAnns constrAnns callAnns
+                       allBinds bind
               else return (0, False)
         n2 <- if runInspect
               then reportInspectedClasses
