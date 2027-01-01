@@ -173,11 +173,12 @@ import Fusion.Plugin.Inspect
 -- ghc-options: -fplugin-opt=Fusion.Plugin:inspect-boundaries
 -- @
 --
--- To neutralize the 'Fusion.Plugin.Types.Fuse' annotation, making it a no-op,
--- pass the @fuse-ignore@ option:
+-- To neutralize the 'Fusion.Plugin.Types.Fuse' and
+-- 'Fusion.Plugin.Types.ModifyFuse' annotations, making them no-ops, pass the
+-- @ignore-fuse@ option:
 --
 -- @
--- ghc-options: -fplugin-opt=Fusion.Plugin:fuse-ignore
+-- ghc-options: -fplugin-opt=Fusion.Plugin:ignore-fuse
 -- @
 --
 -- With this option the plugin does not force-inline anything, so the generated
@@ -278,7 +279,7 @@ defaultOptions = Options
     , optionsInspectFused = False
     , optionsInspectUnboxed = False
     , optionsInspectBoundaries = False
-    , optionsFuseIgnore = False
+    , optionsIgnoreFuse = False
     }
 
 setDumpCore :: Monad m => Bool -> StateT ([CommandLineOption], Options) m ()
@@ -330,11 +331,11 @@ setInspectBoundaries val = do
     (args, opts) <- get
     put (args, opts { optionsInspectBoundaries = val })
 
-setFuseIgnore
+setIgnoreFuse
     :: Monad m => Bool -> StateT ([CommandLineOption], Options) m ()
-setFuseIgnore val = do
+setIgnoreFuse val = do
     (args, opts) <- get
-    put (args, opts { optionsFuseIgnore = val })
+    put (args, opts { optionsIgnoreFuse = val })
 
 setVerbosityLevel :: Monad m
     => ReportMode -> StateT ([CommandLineOption], Options) m ()
@@ -370,7 +371,7 @@ parseOptions args =
             "inspect-fused" -> setInspectFused True
             "inspect-unboxed" -> setInspectUnboxed True
             "inspect-boundaries" -> setInspectBoundaries True
-            "fuse-ignore" -> setFuseIgnore True
+            "ignore-fuse" -> setIgnoreFuse True
             "verbose=1" -> setVerbosityLevel ReportWarn
             "verbose=2" -> setVerbosityLevel ReportVerbose
             "verbose=3" -> setVerbosityLevel ReportVerbose1
@@ -581,13 +582,13 @@ install args todos
         --
         -- TODO do not run simplify if we did not do anything in markInline phase.
         --
-        -- When @fuse-ignore@ is set we neutralize the 'Fuse' annotation: the
+        -- When @ignore-fuse@ is set we neutralize the 'Fuse' annotation: the
         -- force-inlining (markInline) and the follow-up gentle simplify passes
         -- are skipped so codegen is left unchanged. Only the reporting pass
         -- runs, so violations are still reported, but against GHC's ordinary
         -- (un-force-inlined) baseline rather than the force-inlined one.
         let markPasses
-                | optionsFuseIgnore options = []
+                | optionsIgnoreFuse options = []
                 | otherwise =
                     [ fusionMarkInline 1 ReportSilent True
                     , simplify
