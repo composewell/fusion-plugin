@@ -177,6 +177,10 @@ tests root =
         ( "Function names in Permit lists allow their call boundaries"
         , expectMessages callees <$> run "Callees" []
         )
+    , since 910
+        ( "A function name in a Permit list stands for the function it wraps"
+        , expectMessages wrapper <$> run "Wrapper" []
+        )
     , ( "A data constructor name in a Permit list is an error"
       , expectFailure "lists data constructor(s)" <$> run "BadName" []
       )
@@ -386,6 +390,11 @@ tests root =
             ++ " remove): [Callees.useAny]"
         ]
 
+    wrapper =
+        [ "writeHandleForbidden: found forbidden constructions at the calls"
+            ++ " to " ++ hPutBuf2 ++ ": [" ++ intType ++ "]"
+        ]
+
     readMutVar =
         "; at the calls to " ++ primModule ++ ".readMutVar#: [" ++ intType
             ++ "]"
@@ -425,6 +434,7 @@ tests root =
 #if __GLASGOW_HASKELL__ >= 910
     maybeType = "GHC.Internal.Maybe.Maybe"
     hGetBufSome1 = "GHC.Internal.IO.Handle.Text.hGetBufSome1"
+    hPutBuf2 = "GHC.Internal.IO.Handle.Text.hPutBuf2"
     showClass = "GHC.Internal.Show.Show"
     eitherType = "GHC.Internal.Data.Either.Either"
     srcNotesClass =
@@ -443,6 +453,7 @@ tests root =
 #else
     maybeType = "GHC.Maybe.Maybe"
     hGetBufSome1 = "GHC.IO.Handle.Text.hGetBufSome1"
+    hPutBuf2 = "GHC.IO.Handle.Text.hPutBuf2"
     showClass = "GHC.Show.Show"
     eitherType = "Data.Either.Either"
     srcNotesClass = []

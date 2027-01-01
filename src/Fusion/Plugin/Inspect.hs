@@ -754,11 +754,47 @@ aliasOf (App e (Type _)) = aliasOf e
 aliasOf (Var v) | isCallHead v = Just v
 aliasOf _ = Nothing
 
+-- | The function that a definition only wraps, for example @hPutBuf2@ in
+-- the unfolding of @hPutBuf1@:
+--
+-- > \h ptr n s -> case hPutBuf2 h ptr n True s of (# s1, _ #) -> (# s1, () #)
+--
+-- A wrapper calls the function and returns its result, or a constructor
+-- application whose arguments are variables or literals. GHC inlines such a
+-- definition, and the callers call the wrapped function.
+wrappedCallee :: CoreExpr -> Maybe Id
+wrappedCallee (Lam _ e) = wrappedCallee e
+wrappedCallee (Cast e _) = wrappedCallee e
+wrappedCallee (Tick _ e) = wrappedCallee e
+wrappedCallee (Case scrut _ _ [ALT_CONSTR(_,_,rhs)])
+    | isTrivialResult rhs = externalCallHead scrut
+wrappedCallee e = externalCallHead e
+
+-- | True if an expression is a variable, a literal or a constructor
+-- application whose arguments are variables or literals.
+isTrivialResult :: CoreExpr -> Bool
+isTrivialResult e =
+    exprIsTrivial e
+        || case collectArgs (stripCastsTicks e) of
+            (Var v, args) ->
+                isJust (isDataConWorkId_maybe v) && all exprIsTrivial args
+            _ -> False
+
+-- | The function that an expression calls, if it is a top-level function.
+externalCallHead :: CoreExpr -> Maybe Id
+externalCallHead e =
+    case callHead e of
+        Just g | isExternalName (getName g) -> Just g
+        _ -> Nothing
+
 -- | The names that stand for a function in a Permit list: its own name, and
 -- the function that its definition renames (see 'aliasOf'). The definition of
 -- a function of the current module is its binding, that of an imported
--- function is its unfolding. The arguments are the top-level bindings and the
--- module of the current module.
+-- function is its unfolding. For an imported function, the names also
+-- include the function that the definition wraps (see 'wrappedCallee'), and
+-- the functions that these rename or wrap in turn. For example, @hPutBuf@
+-- renames @hPutBuf1@, which wraps @hPutBuf2@. The arguments are the
+-- top-level bindings and the module of the current module.
 permittedNames
     :: [(CoreBndr, CoreExpr)] -> Maybe Module -> Name -> CoreM [Name]
 permittedNames allBinds thisModule n =
@@ -766,15 +802,27 @@ permittedNames allBinds thisModule n =
         e : _ -> return (n : aliasNames e)
         []
             | nameModule_maybe n == thisModule -> return [n]
-            | otherwise -> do
-                i <- lookupId n
-                return
-                    $ n : maybe [] aliasNames
-                            (maybeUnfoldingTemplate (realIdUnfolding i))
+            | otherwise -> (n :) <$> definedBy [n] n
 
     where
 
     aliasNames = maybe [] (\g -> [getName g]) . aliasOf
+
+    renamedOrWrapped e =
+        case aliasOf e of
+            Just g -> Just g
+            Nothing -> wrappedCallee e
+
+    -- The functions that an imported function renames or wraps, and those
+    -- that they rename or wrap in turn. The names already visited stop a
+    -- cycle.
+    definedBy seen m = do
+        i <- lookupId m
+        case maybeUnfoldingTemplate (realIdUnfolding i)
+                >>= renamedOrWrapped of
+            Just g | getName g `notElem` seen ->
+                (getName g :) <$> definedBy (getName g : seen) (getName g)
+            _ -> return []
 
 -- | The callee of a call boundary as shown in a report: a function that a
 -- Permit list can name, qualified with its module, without generated
