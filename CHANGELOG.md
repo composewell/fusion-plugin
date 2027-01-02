@@ -1,11 +1,9 @@
 ## Unreleased
 
-* Add the following fusion annotations:
-  * `FuseTypes`: mark specified types fusible within a specific binding.
-  * `NoFuseTypes`: disable `Fuse` annotations on the specified types
-    within a specific binding.
-  * `NoFuse`: disable forced inlining within a specific binding
-    altogether, irrespective of type.
+* Add the `ModifyFuse` annotation to change the fusible types within a
+  specific binding: add types to the `Fuse` types of the module (`AddFuse`),
+  remove types from them (`IgnoreFuse`), or list all the fusible types
+  (`FuseOnly`).
 * Add the following type inspection annotations:
   * `InspectPatternMatches`: Forbid or permit pattern-matching (scrutinizing)
     of given types within a binding.
@@ -13,6 +11,13 @@
     types within a binding.
   * `InspectTypeClasses`: Forbid or permit existence of given type
     classe dictionaries within a binding.
+  * `PermitCalls`: permit the pattern matches and the constructions at the
+    calls to functions that are not inlined.
+  * `CheckFusion`: check a binding without permitting anything.
+
+  A binding with any of these annotations is checked for the pattern
+  matches, the constructions and the type classes. A kind without an
+  annotation reports all its occurrences.
 * Add the following core inspection annotations:
   * `MaxCoreSize`: report the size of the optimized Core of a binding.
   * `DumpCore`: write the core of a specific binding to a file.
@@ -31,6 +36,8 @@
     binding to a file.
   * `csv-append`: append to the `core-sizes.csv` files (a header row plus
     the run's rows) instead of truncating them on each compilation.
+  * `ignore-fuse`: ignore the `Fuse` and `ModifyFuse` annotations, so that
+    the plugin does not force inlining, but still reports the violations.
 
 Bug fixes:
 * Fix the `dump-core` CLI option which stopped working on GHC-9.6 and

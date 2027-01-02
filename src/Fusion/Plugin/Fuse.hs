@@ -33,6 +33,12 @@ import GHC.Plugins
 import GhcPlugins
 #endif
 
+#if MIN_VERSION_ghc(9,0,0) && !MIN_VERSION_ghc(9,2,0)
+import GHC.Utils.Panic (throwGhcExceptionIO, GhcException(ProgramError))
+#elif !MIN_VERSION_ghc(9,0,0)
+import Panic (throwGhcExceptionIO, GhcException(ProgramError))
+#endif
+
 import Fusion.Plugin.Types
 
 import Fusion.Plugin.Common
@@ -66,9 +72,7 @@ import Fusion.Plugin.Common
 -- Keyed by 'OccName' string rather than by 'Name'/'Unique'. A top-level Id's
 -- Unique -- and even its 'NameSort' -- is not guaranteed to survive the
 -- Core-to-core passes while OccName stays the same.
-#define FUSE_TYPES_FM Map.Map String FuseTypes
-#define NO_FUSE_TYPES_FM Map.Map String NoFuseTypes
-#define NO_FUSE_FM Map.Map String NoFuse
+#define FUSE_CHANGES_FM Map.Map String FuseChanges
 
 #if MIN_VERSION_ghc(8,6,0)
 
@@ -159,7 +163,7 @@ needInlineCaseAlt
 needInlineCaseAlt dflags parents anns bndr =
     let mesg = "Binder: " ++ listPath dflags parents
         parentBndr = getNonRecBinder (head parents)
-        matched = altsContainsAnn dflags (isJust . lookupUFM anns) bndr
+        matched = altsContainsAnn id dflags (isJust . lookupUFM anns) bndr
     in if hasNoInlineBinder parentBndr
        then case matched of
                 Just (ALT_CONSTR(DataAlt dcon,_,_)) ->
@@ -419,53 +423,77 @@ constructingBinders anns bind = goLet [] bind
     goLet parents (Rec bs) =
         bs >>= (\(b, expr1) -> goLet parents $ NonRec b expr1)
 
--- | If the given top level binder carries a 'FuseTypes' annotation, return the
--- module-wide 'Fuse' annotation map augmented with an entry for each of the
--- named types, so that they are treated exactly like 'Fuse'-annotated types
--- while inlining inside this binding -- and nowhere else. Returns the map
--- unchanged if the binder is not annotated.
-augmentFuseTypes :: UNIQ_FM -> FUSE_TYPES_FM -> CoreBndr -> CoreM (UNIQ_FM)
-augmentFuseTypes anns fuseTypesAnns b =
-    case Map.lookup (getOccString (getName b)) fuseTypesAnns of
-        Nothing -> return anns
-        Just (FuseTypes ns) -> do
-            names <- resolveTHNames ns
-            return $ plusUFM anns (listToUFM (map (\n -> (n, [Fuse])) names))
+-- | The 'ModifyFuse' annotation of a binding, with the names resolved.
+data FuseChanges
+    = AddTypes [Name]
+    | IgnoreTypes [Name]
+    | OnlyTypes [Name]
 
-removeFuseTypes :: UNIQ_FM -> NO_FUSE_TYPES_FM -> CoreBndr -> CoreM (UNIQ_FM)
-removeFuseTypes anns noFuseTypesAnns b =
-    case Map.lookup (getOccString (getName b)) noFuseTypesAnns of
-        Nothing -> return anns
-        Just (NoFuseTypes ns) -> do
-            names <- resolveTHNames ns
-            return $ delListFromUFM anns names
+-- | Read the 'ModifyFuse' annotations of the module and resolve their names.
+-- Throw an exception if an annotation, or a name in it, has no effect.
+getFuseChanges :: ModGuts -> CoreM (FUSE_CHANGES_FM)
+getFuseChanges guts =
+    getAnnotationsByStableName "ModifyFuse" deserializeWithData guts
+        >>= Map.traverseWithKey resolve
 
-removeFuse :: UNIQ_FM -> NO_FUSE_FM -> CoreBndr -> UNIQ_FM
-removeFuse anns noFuseAnns b =
-    case Map.lookup (getOccString (getName b)) noFuseAnns of
+    where
+
+    resolve bndr ann =
+        case ann of
+            AddFuse ns -> AddTypes <$> checked bndr "AddFuse" True ns
+            IgnoreFuse ns -> IgnoreTypes <$> checked bndr "IgnoreFuse" True ns
+            FuseOnly ns -> OnlyTypes <$> checked bndr "FuseOnly" False ns
+
+    checked bndr annName nonEmpty names = do
+        check bndr (not (nonEmpty && null names)) $
+            "has an " ++ annName ++ " annotation without any types"
+        let duplicates = DL.nub (names DL.\\ DL.nub names)
+        check bndr (null duplicates) $
+            "lists " ++ showNames duplicates ++ " more than once in its "
+                ++ annName ++ " annotation"
+        resolveTHNames names
+
+    check bndr ok problem =
+        if ok
+        then return ()
+        else
+            liftIO $ throwGhcExceptionIO $ ProgramError $
+                "fusion-plugin: the binding '" ++ bndr ++ "' " ++ problem
+                    ++ "."
+
+    showNames = DL.intercalate ", " . map show
+
+-- | Apply the 'ModifyFuse' annotation of the given top level binder, if it has
+-- one, to the module-wide 'Fuse' annotation map. The result is used only
+-- while inlining inside this binding.
+applyFuseChanges :: UNIQ_FM -> FUSE_CHANGES_FM -> CoreBndr -> UNIQ_FM
+applyFuseChanges anns changes b =
+    case Map.lookup (getOccString (getName b)) changes of
         Nothing -> anns
-        Just NoFuse -> emptyUFM
+        Just (AddTypes ns) -> plusUFM anns (fuseMap ns)
+        Just (IgnoreTypes ns) -> delListFromUFM anns ns
+        Just (OnlyTypes ns) -> fuseMap ns
+
+    where
+
+    fuseMap ns = listToUFM (map (\n -> (n, [Fuse])) ns)
 
 markInline :: Int -> ReportMode -> Bool -> ModGuts -> CoreM ModGuts
 markInline pass reportMode transform guts = do
     putMsgS $ "fusion-plugin: Checking bindings to inline..."
     dflags <- getDynFlags
     anns <- FMAP_SND getAnnotations deserializeWithData guts
-    fuseTypesAnns <-
-        getAnnotationsByStableName "FuseTypes" deserializeWithData guts
-    noFuseTypesAnns <-
-        getAnnotationsByStableName "NoFuseTypes" deserializeWithData guts
-    noFuseAnns <-
-        getAnnotationsByStableName "NoFuse" deserializeWithData guts
+    fuseChanges <- getFuseChanges guts
     let pkgName = modulePackageName (mg_module guts)
         modName = moduleNameString (moduleName (mg_module guts))
         modBinds = flattenBinds (mg_binds guts)
-    if (anyUFM (any (== Fuse)) anns || not (Map.null fuseTypesAnns))
+    if anyUFM (any (== Fuse)) anns
+        || any addsTypes (Map.elems fuseChanges)
     then do
         r <- bindsOnlyPass
                 (mapM
                     (transformBind
-                        dflags anns fuseTypesAnns noFuseTypesAnns noFuseAnns
+                        dflags anns fuseChanges
                         pkgName modName modBinds))
                 guts
         if dbgLevel > 0
@@ -475,20 +503,15 @@ markInline pass reportMode transform guts = do
 
     where
 
+    addsTypes (AddTypes ns) = not (null ns)
+    addsTypes (IgnoreTypes _) = False
+    addsTypes (OnlyTypes ns) = not (null ns)
+
     -- transformBind :: DynFlags -> UniqFM Unique [Fuse] -> CoreBind -> CoreM CoreBind
     transformBind
-            dflags anns0 fuseTypesAnns noFuseTypesAnns noFuseAnns
+            dflags anns0 fuseChanges
             pkgName modName modBinds bind@(NonRec b _) = do
-        -- Types named in a 'FuseTypes' annotation on this binding act as if
-        -- they were 'Fuse'-annotated, but only while inlining inside it.
-        -- Types named in a 'NoFuseTypes' annotation are stripped of their
-        -- 'Fuse' status locally, overriding the above and any module-wide
-        -- 'Fuse' annotation for this binding only. A 'NoFuse' annotation
-        -- overrides all of the above, disabling forced inlining for this
-        -- binding altogether irrespective of type.
-        anns1 <- augmentFuseTypes anns0 fuseTypesAnns b
-        anns2 <- removeFuseTypes anns1 noFuseTypesAnns b
-        let anns = removeFuse anns2 noFuseAnns b
+        let anns = applyFuseChanges anns0 fuseChanges b
         let (blockedPat, patternMatches) =
                 partitionEithers (letBndrsThatAreCases dflags anns bind)
         let uniqPat = DL.nub (map (getNonRecBinder. head . fst) patternMatches)
@@ -548,7 +571,7 @@ markInline pass reportMode transform guts = do
         return bind'
 
     transformBind
-            dflags anns fuseTypesAnns noFuseTypesAnns noFuseAnns
+            dflags anns fuseChanges
             pkgName modName modBinds (Rec bs) = do
         fmap Rec (mapM transformAsNonRec bs)
 
@@ -556,7 +579,7 @@ markInline pass reportMode transform guts = do
 
         transformAsNonRec (b, expr) = do
             r <- transformBind
-                    dflags anns fuseTypesAnns noFuseTypesAnns noFuseAnns
+                    dflags anns fuseChanges
                     pkgName modName modBinds (NonRec b expr)
             case r of
                 NonRec b1 expr1 -> return (b1, expr1)

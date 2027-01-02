@@ -30,11 +30,28 @@ import GHC.Utils.Panic (throwGhcExceptionIO, GhcException(ProgramError))
 import Panic (throwGhcExceptionIO, GhcException(ProgramError))
 #endif
 
+-- Functions that a permitted function renames. GHC.Plugins of older GHC
+-- versions exports them.
+#if MIN_VERSION_ghc(9,2,0)
+import GHC.Types.TyThing (TyThing(ATyCon), lookupId, lookupThing)
+#endif
+
+-- Cold code. GHC.Plugins of older GHC versions exports exprIsDeadEnd, or
+-- exprIsBottom before GHC 9.0.
+#if MIN_VERSION_ghc(9,6,0)
+import GHC.Core.Opt.Arity (exprIsDeadEnd)
+#endif
+
 -- Core size reporting
 #if MIN_VERSION_ghc(9,0,0)
 import GHC.Core.Stats (exprStats, CoreStats(cs_tm))
 #else
 import CoreStats (exprStats, CoreStats(cs_tm))
+#endif
+
+-- Source notes
+#if MIN_VERSION_ghc(9,10,0)
+import GHC.Types.Tickish (CoreTickish, GenTickish(SourceNote))
 #endif
 
 import Fusion.Plugin.Types
@@ -47,10 +64,12 @@ import Fusion.Plugin.Common
     , binderClosure
     , binderDisplayName
     , constrTyCon
+    , familyTyCon
     , dumpBindCore
     , exprVarOccs
     , getAnnotationsByStableName
     , getNonRecBinder
+    , isVerbose
     , listPath
     , lookupBinderAnn
     , modulePackageName
@@ -73,6 +92,8 @@ import Fusion.Plugin.Common
 #define INSPECT_CLASSES_FM Map.Map String InspectTypeClasses
 #define MAX_CORE_SIZE_FM Map.Map String MaxCoreSize
 #define DUMP_CORE_FM Map.Map String DumpCore
+#define PERMIT_CALLS_FM Map.Map String PermitCalls
+#define CHECK_FUSION_FM Map.Map String CheckFusion
 
 #if MIN_VERSION_ghc(8,6,0)
 
@@ -107,11 +128,20 @@ import Fusion.Plugin.Common
 -- annotated function's direct @$w@ worker /is/ included. Excluded on the
 -- output side: any construction not in the direct tail spine -- one fed into a
 -- call\/jump, let-bound, or built inside a nested lambda -- since it is
--- consumed within the binding. Anything excluded is a real fusion hit.
+-- consumed within the binding. The tail of the body of a join point is in the
+-- tail spine if the let that defines it is. Anything excluded is a real
+-- fusion hit.
+--
+-- The 'Maybe Id' is the callee of a call boundary (see 'CallEnv'). It is the
+-- function that a construction is passed to, or whose result a match takes
+-- apart.
+--
+-- The 'SrcNotes' are the source notes around the hit (see 'ceNotes'). They
+-- are used only in the messages.
 data Context
-    = CaseAlt Bool (Alt CoreBndr)
-    | CaseScrut Bool CoreBndr
-    | Constr Bool Id
+    = CaseAlt Bool (Maybe Id) SrcNotes (Alt CoreBndr)
+    | CaseScrut Bool (Maybe Id) SrcNotes CoreBndr
+    | Constr Bool (Maybe Id) SrcNotes Id
 
 -- Inspection detects everything detectable: it looks for interesting types
 -- everywhere in a binding, in every subexpression including case scrutinees.
@@ -175,14 +205,688 @@ participatesInCycle allBinds v e0 = reach (refsOf e0) emptyVarSet
                 Just e  -> reach (refsOf e ++ ws) (extendVarSet seen w)
                 Nothing -> reach ws (extendVarSet seen w)
 
+-------------------------------------------------------------------------------
+-- Cold code
+-------------------------------------------------------------------------------
+
+#if !MIN_VERSION_ghc(9,0,0)
+exprIsDeadEnd :: CoreExpr -> Bool
+exprIsDeadEnd = exprIsBottom
+#endif
+
+-------------------------------------------------------------------------------
+-- Source notes
+-------------------------------------------------------------------------------
+
+-- | The spans of the source notes that GHC puts around an expression when the
+-- code is compiled with @-g1@ or above, outermost first. GHC keeps them in the
+-- unfoldings, so the code that is inlined from another module keeps the
+-- spans of that module. GHC floats and merges the ticks, so the innermost
+-- note is not always the origin of the expression.
+type SrcNotes = [RealSrcSpan]
+
+-- | The span of a source note. With GHC before 9.10, the source notes are
+-- not used, so that the code does not depend on how these versions define
+-- them.
+#if MIN_VERSION_ghc(9,10,0)
+tickSrcSpan :: CoreTickish -> Maybe RealSrcSpan
+tickSrcSpan (SourceNote sp _) = Just sp
+tickSrcSpan _ = Nothing
+#else
+tickSrcSpan :: a -> Maybe RealSrcSpan
+tickSrcSpan _ = Nothing
+#endif
+
+-- | The source notes in the ticks directly around an expression, and the
+-- expression under them.
+collectSrcNotes :: CoreExpr -> (SrcNotes, CoreExpr)
+collectSrcNotes (Tick t e) =
+    let (ns, e1) = collectSrcNotes e
+    in (maybe ns (: ns) (tickSrcSpan t), e1)
+collectSrcNotes e = ([], e)
+
+-- | The source notes of an expression: the notes directly around it, or the
+-- notes of the enclosing expression if it has none.
+nestSrcNotes :: SrcNotes -> SrcNotes -> SrcNotes
+nestSrcNotes outer [] = outer
+nestSrcNotes _ ns = ns
+
+-- | Show the source notes, innermost first, for a message. A span that
+-- contains another span of the list, such as the span of a whole definition,
+-- says less about the origin of the hit, so it is left out.
+showSrcNotes :: SrcNotes -> String
+showSrcNotes [] = ""
+showSrcNotes ns =
+    " at " ++ DL.intercalate ", " (map showSpan (reverse specific))
+
+    where
+
+    distinct = DL.nub ns
+    specific =
+        filter
+            (\a -> not (any (\b -> b /= a && containsSpan a b) distinct))
+            distinct
+
+    -- In the form that GHC uses: file:line:col-col for a span on one line,
+    -- file:(line,col)-(line,col) for a span on several lines.
+    showSpan sp =
+        let l1 = srcSpanStartLine sp
+            l2 = srcSpanEndLine sp
+            c1 = srcSpanStartCol sp
+            c2 = srcSpanEndCol sp
+            -- The end column is one past the last character.
+            pos
+                | l1 /= l2 =
+                    "(" ++ show l1 ++ "," ++ show c1 ++ ")-("
+                        ++ show l2 ++ "," ++ show (c2 - 1) ++ ")"
+                | c2 - c1 <= 1 = show l1 ++ ":" ++ show c1
+                | otherwise =
+                    show l1 ++ ":" ++ show c1 ++ "-" ++ show (c2 - 1)
+        in unpackFS (srcSpanFile sp) ++ ":" ++ pos
+
+-------------------------------------------------------------------------------
+-- Join point parameters that are only called
+-------------------------------------------------------------------------------
+
+-- | Remove the casts and ticks around an expression.
+stripCastsTicks :: CoreExpr -> CoreExpr
+stripCastsTicks (Cast e _) = stripCastsTicks e
+stripCastsTicks (Tick _ e) = stripCastsTicks e
+stripCastsTicks e = e
+
+-- | Remove the casts, ticks and lambdas around an expression.
+stripLams :: CoreExpr -> CoreExpr
+stripLams (Lam _ e) = stripLams e
+stripLams (Cast e _) = stripLams e
+stripLams (Tick _ e) = stripLams e
+stripLams e = e
+
+-- | Like 'collectArgs', but also through the casts and ticks around the head
+-- of a call, as in @(f x `cast` co) s@.
+collectCallArgs :: CoreExpr -> (CoreExpr, [CoreExpr])
+collectCallArgs = go []
+
+    where
+
+    go args (App f a) = go (a : args) f
+    go args (Cast e _) = go args e
+    go args (Tick _ e) = go args e
+    go args e = (e, args)
+
+-- | For each argument of a call with the given head, whether the argument is
+-- passed to a join point parameter that is only called. The first argument
+-- is the result of 'calledJoinParams'.
+calledArgs :: VarEnv [Bool] -> CoreExpr -> [Bool]
+calledArgs env fun =
+    case fun of
+        Var j | Just flags <- lookupVarEnv env j -> flags ++ repeat False
+        _ -> repeat False
+
+-- | The join points in an expression and their parameters, type parameters
+-- included.
+joinParams :: CoreExpr -> [(Id, [Var])]
+joinParams = go
+
+    where
+
+    go (Let b e) = concatMap goBind (flattenBinds [b]) ++ go e
+    go (App f a) = go f ++ go a
+    go (Lam _ e) = go e
+    go (Case e _ _ alts) =
+        go e ++ concatMap (\(ALT_CONSTR(_,_,rhs)) -> go rhs) alts
+    go (Cast e _) = go e
+    go (Tick _ e) = go e
+    go _ = []
+
+    goBind (b, rhs)
+        | isJoinId b =
+            let (ps, body) = collectNBinders (idJoinArity b) rhs
+            in (b, ps) : go body
+        | otherwise = go rhs
+
+-- | The given variables whose value may escape in an expression, assuming
+-- that the join point parameters that the first argument marks as only
+-- called are only called. A variable does not escape at a saturated call of
+-- it outside deferred code (see 'csDeferred'), and where it is passed as an
+-- argument of a jump to a parameter that is only called. The call is
+-- saturated if its type is not a function type. Any other occurrence lets
+-- the value escape, for example to a function that may call it inside
+-- @catch#@, or as the result.
+escapingVars :: VarEnv [Bool] -> VarSet -> CoreExpr -> VarSet
+escapingVars env cands = go False
+
+    where
+
+    var v
+        | v `elemVarSet` cands = unitVarSet v
+        | otherwise = emptyVarSet
+
+    partial t = isFunTy t || isForAllTy t
+
+    go _ (Var v) = var v
+    go d e@(App _ _) =
+        let (fun, args) = collectCallArgs e
+            headVars =
+                case fun of
+                    Var v
+                        | d || partial (exprType e) -> var v
+                        | otherwise -> emptyVarSet
+                    _ -> go d fun
+        in unionVarSets
+            (headVars : zipWith (goArg d) (calledArgs env fun) args)
+    go d (Lam b e) = go (d || isId b) e
+    go d (Let b e) = unionVarSets (go d e : map (goBind d) (flattenBinds [b]))
+    go d (Case e _ _ alts) =
+        unionVarSets (go d e : [go d rhs | ALT_CONSTR(_,_,rhs) <- alts])
+    go d (Cast e _) = go d e
+    go d (Tick _ e) = go d e
+    go _ _ = emptyVarSet
+
+    goBind d (b, rhs)
+        | isJoinId b = go d (snd (collectNBinders (idJoinArity b) rhs))
+        | otherwise = go True rhs
+
+    -- The body of a lambda passed to a parameter that is only called runs
+    -- where the parameter is called.
+    goArg d called a
+        | called && not d =
+            case stripCastsTicks a of
+                Var _ -> emptyVarSet
+                _ -> go False (stripLams a)
+        | otherwise = go True a
+
+-- | For each join point in an expression, whether each of its parameters is
+-- only called (see 'escapingVars'). A join point is a part of the binding in
+-- which it is defined, so a parameter that is only called runs at the call,
+-- where no function can catch its exception. A parameter passed in a jump to
+-- a parameter that is only called, as in a loop, is also only called. The
+-- result is the greatest set of parameters with this property.
+calledJoinParams :: CoreExpr -> VarEnv [Bool]
+calledJoinParams expr
+    | null joins = emptyVarEnv
+    | otherwise = loop emptyVarSet
+
+    where
+
+    joins = joinParams expr
+    cands = mkVarSet (concatMap snd joins)
+
+    envOf esc =
+        mkVarEnv [(j, map (not . (`elemVarSet` esc)) ps) | (j, ps) <- joins]
+
+    loop esc =
+        let esc1 = esc `unionVarSet` escapingVars (envOf esc) cands expr
+        in if sizeVarSet esc1 == sizeVarSet esc
+           then envOf esc
+           else loop esc1
+
+-- | The state of a traversal that finds cold code. Cold code runs at most
+-- once before the computation ends, for example a call to 'error', so its
+-- cost does not grow with the number of elements. With a @Permit...@
+-- annotation, the hits in cold code are not reported, except the hits on a
+-- 'Fuse' type.
+--
+-- An expression is cold if GHC considers it a dead end ('exprIsDeadEnd'),
+-- it is not deferred (see 'csDeferred'), and it cannot be a loop (see
+-- 'csLoops'). Everything below a cold expression is cold.
+data ColdState = ColdState
+    { csActive :: Bool
+    -- ^ Whether to find cold code at all.
+    , csCold :: Bool
+    -- ^ The current expression is cold.
+    , csDeferred :: Bool
+    -- ^ The current expression may be evaluated later, possibly for every
+    -- element. This is the case for an argument of a call, the body of a
+    -- value lambda, and the RHS of a let binding that is not a join point.
+    -- The function that receives it may catch the exception, as @catch#@
+    -- does with its action, so it is never cold. However, an argument of a
+    -- jump to a join point parameter that is only called is not deferred,
+    -- and neither is the body of a lambda there (see 'csCalled').
+    , csCalled :: VarEnv [Bool]
+    -- ^ For each join point, whether each of its parameters is only called
+    -- (see 'calledJoinParams').
+    , csLoops :: VarSet
+    -- ^ The recursive binders in scope. A loop without an exit is a dead
+    -- end, but it is the hot path, so an expression that refers to one of
+    -- these binders is not cold.
+    }
+
+-- | The state at the start of the body of a binding.
+coldStart :: Bool -> Bool -> Bool -> VarSet -> ColdState
+coldStart active cold deferred loops =
+    ColdState
+        { csActive = active
+        , csCold = cold
+        , csDeferred = deferred
+        , csCalled = emptyVarEnv
+        , csLoops = loops
+        }
+
+-- | The state for the whole body of a binding, with the join point parameters
+-- in it that are only called.
+coldBody :: ColdState -> CoreExpr -> ColdState
+coldBody cs e
+    | csActive cs = cs { csCalled = calledJoinParams e }
+    | otherwise = cs
+
+-- | True if the expression contains a recursive binding, which may be a loop
+-- without an exit.
+hasRecBind :: CoreExpr -> Bool
+hasRecBind (Let (Rec _) _) = True
+hasRecBind (Let (NonRec _ e1) e2) = hasRecBind e1 || hasRecBind e2
+hasRecBind (App e1 e2) = hasRecBind e1 || hasRecBind e2
+hasRecBind (Lam _ e) = hasRecBind e
+hasRecBind (Case e _ _ alts) =
+    hasRecBind e || any (\(ALT_CONSTR(_,_,e1)) -> hasRecBind e1) alts
+hasRecBind (Cast e _) = hasRecBind e
+hasRecBind (Tick _ e) = hasRecBind e
+hasRecBind _ = False
+
+-- | The state for the given expression, which is a subexpression of the
+-- expression of the given state.
+coldEnter :: ColdState -> CoreExpr -> ColdState
+coldEnter cs e
+    | csActive cs
+    , not (csCold cs)
+    , not (csDeferred cs)
+    , exprIsDeadEnd e
+    , not (hasRecBind e)
+    , disjointVarSet (exprFreeVars e) (csLoops cs) = cs { csCold = True }
+    | otherwise = cs
+
+-- | The state for an expression that may be evaluated later (see
+-- 'csDeferred').
+coldDefer :: ColdState -> ColdState
+coldDefer cs = cs { csDeferred = True }
+
+-- | The state in the scope of recursive binders (see 'csLoops').
+coldLoops :: [Var] -> ColdState -> ColdState
+coldLoops vs cs = cs { csLoops = extendVarSetList (csLoops cs) vs }
+
+-- | The variables, both occurrences and binders, and the types that occur in
+-- an expression outside cold code. The 'Bool' is 'True' for an item in
+-- deferred code (see 'csDeferred'). The 'SrcNotes' are the source notes
+-- around the item (see 'nestSrcNotes').
+nonColdItems
+    :: ColdState -> CoreExpr -> [(Bool, SrcNotes, Either Var Type)]
+nonColdItems cs0 e0 = go [] (coldBody cs0 e0) e0
+
+    where
+
+    go ns cs e =
+        let cs1 = coldEnter cs e
+        in if csCold cs1 then [] else goE ns cs1 e
+
+    item ns cs x = (csDeferred cs, ns, x)
+
+    goE ns cs (Var v) = [item ns cs (Left v)]
+    goE _ _ (Lit _) = []
+    goE ns cs e@(App _ _) =
+        let (fun, args) = collectArgs e
+        in go ns cs fun
+            ++ concat
+                (zipWith (goArg ns cs) (calledArgs (csCalled cs) fun) args)
+    goE ns cs (Lam b e) =
+        item ns cs (Left b) : go ns (if isId b then coldDefer cs else cs) e
+    goE ns cs (Let b e) =
+        let cs1 =
+                case b of
+                    Rec bs -> coldLoops (map fst bs) cs
+                    NonRec _ _ -> cs
+        in goBind ns cs1 b ++ go ns cs1 e
+    goE ns cs (Case e b t alts) =
+        go ns cs e
+            ++ [item ns cs (Left b), item ns cs (Right t)]
+            ++ concatMap (goAlt ns cs) alts
+    goE ns cs (Cast e _) = go ns cs e
+    goE ns cs e@(Tick _ _) =
+        let (ns1, e1) = collectSrcNotes e
+        in go (nestSrcNotes ns ns1) cs e1
+    goE ns cs (Type t) = [item ns cs (Right t)]
+    goE _ _ (Coercion _) = []
+
+    goAlt ns cs (ALT_CONSTR(_,bs,e)) =
+        map (item ns cs . Left) bs ++ go ns cs e
+
+    goArg ns cs called a
+        | called = goCalled ns cs a
+        | otherwise = go ns (coldDefer cs) a
+
+    -- An argument passed to a join point parameter that is only called
+    -- (see 'csCalled').
+    goCalled ns cs (Lam b e) = item ns cs (Left b) : goCalled ns cs e
+    goCalled ns cs (Cast e _) = goCalled ns cs e
+    goCalled ns cs e@(Tick _ _) =
+        let (ns1, e1) = collectSrcNotes e
+        in goCalled (nestSrcNotes ns ns1) cs e1
+    goCalled ns cs e = go ns cs e
+
+    goBind ns cs (NonRec b e) = item ns cs (Left b) : goRhs ns cs b e
+    goBind ns cs (Rec bs) =
+        concatMap (\(b, e) -> item ns cs (Left b) : goRhs ns cs b e) bs
+
+    goRhs ns cs b e
+        | isJoinId b =
+            let (bs, body) = collectNBinders (idJoinArity b) e
+            in map (item ns cs . Left) bs ++ go ns cs body
+        | otherwise = go ns (coldDefer cs) e
+
+-- | The recursive members of the closure of a binding (see 'csLoops').
+closureLoops :: [(CoreBndr, CoreExpr)] -> CoreBndr -> VarSet
+closureLoops allBinds root =
+    mkVarSet
+        [ v
+        | (v, e) <- binderClosure allBinds root
+        , participatesInCycle allBinds v e
+        ]
+
+-- | The members of the closure of a binding that run outside cold code.
+data HotMembers = HotMembers
+    { hmHot :: VarSet
+    -- ^ The members that the binding uses outside cold code, directly or
+    -- through other such members. The other members, for example a floated
+    -- @lvl@ binding that only calls 'error', are cold.
+    , hmDeferred :: VarSet
+    -- ^ The hot members that are used in deferred code (see 'csDeferred'),
+    -- directly or through other such members. All their code is deferred.
+    }
+
+-- | Find the hot members of the closure of a binding (see 'HotMembers').
+hotMembers :: [(CoreBndr, CoreExpr)] -> CoreBndr -> HotMembers
+hotMembers allBinds root = go [(root, False)] emptyVarSet emptyVarSet
+
+    where
+
+    closure = binderClosure allBinds root
+    topSet = mkVarSet (map fst closure)
+    loops = closureLoops allBinds root
+
+    refs deferred e =
+        [ (v, d)
+        | (d, _, Left v) <- nonColdItems (coldStart True False deferred loops)
+                            (snd (collectBinders e))
+        , v `elemVarSet` topSet
+        ]
+
+    -- A member is visited again if it is first reached from code that is not
+    -- deferred, and later from deferred code.
+    go [] hot deferred = HotMembers hot deferred
+    go ((v, d) : vs) hot deferred
+        | v `elemVarSet` deferred = go vs hot deferred
+        | v `elemVarSet` hot && not d = go vs hot deferred
+        | otherwise =
+            let hot1 = extendVarSet hot v
+                deferred1 = if d then extendVarSet deferred v else deferred
+            in case lookup v closure of
+                Just e -> go (refs d e ++ vs) hot1 deferred1
+                Nothing -> go vs hot1 deferred1
+
+-- | The state at the start of the body of a member of the closure of a
+-- binding. The first argument is 'True' if cold code is to be found.
+memberColdState
+    :: Bool -> HotMembers -> VarSet -> CoreBndr -> ColdState
+memberColdState active hm loops v =
+    coldStart
+        active
+        (active && not (v `elemVarSet` hmHot hm))
+        (v `elemVarSet` hmDeferred hm)
+        loops
+
+-------------------------------------------------------------------------------
+-- Call boundaries
+-------------------------------------------------------------------------------
+
+-- | True for the head of a call. A data constructor builds a value, and a
+-- jump to a join point passes the state of a loop, so neither is a call
+-- boundary.
+isCallHead :: Id -> Bool
+isCallHead v = not (isJust (isDataConId_maybe v)) && not (isJoinId v)
+
+-- | True for the head of a data constructor application.
+isDataConHead :: CoreExpr -> Bool
+isDataConHead (Var v) = isJust (isDataConId_maybe v)
+isDataConHead _ = False
+
+-- | The function that an expression calls, if the expression is a call with
+-- at least one value argument.
+callHead :: CoreExpr -> Maybe Id
+callHead e =
+    case collectArgs (stripCastsTicks e) of
+        (Var v, args) | isCallHead v, any isValArg args -> Just v
+        _ -> Nothing
+
+-- | The function that an argument of the given application is passed to. The
+-- fields of a constructor application are passed to the function that the
+-- application itself is passed to.
+argCallee :: Maybe Id -> CoreExpr -> Maybe Id
+argCallee outer fun
+    | isDataConHead fun = outer
+    | Var v <- fun, isCallHead v = Just v
+    | otherwise = Nothing
+
+-- | The function that a variable is passed to, if every occurrence of the
+-- variable in the expression is an argument of a call to that function. An
+-- occurrence in the RHS of a let binding counts as an argument of the
+-- function that the binder is passed to, for example in
+-- @let x = I# y; m = Just x in f m@.
+soleCallee :: Var -> CoreExpr -> Maybe Id
+soleCallee y body =
+    case go Nothing body of
+        Just g : rest | all (== Just g) rest -> Just g
+        _ -> Nothing
+
+    where
+
+    go argOf (Var v) = [argOf | v == y]
+    go argOf e@(App _ _) =
+        let (fun, args) = collectArgs e
+        in go Nothing fun ++ concatMap (go (argCallee argOf fun)) args
+    go _ (Lam _ e) = go Nothing e
+    go argOf (Let (NonRec b rhs) e) = go (soleCallee b e) rhs ++ go argOf e
+    go argOf (Let b e) = concatMap (go Nothing) (rhssOfBind b) ++ go argOf e
+    go argOf (Case e _ _ alts) =
+        go Nothing e ++ concatMap (go argOf) (rhssOfAlts alts)
+    go argOf (Cast e _) = go argOf e
+    go argOf (Tick _ e) = go argOf e
+    go _ _ = []
+
+-- | The calls that the current expression of a traversal belongs to.
+data CallEnv = CallEnv
+    { ceArgOf :: Maybe Id
+    -- ^ The function that the value of the current expression is passed to as
+    -- an argument. The value can be passed directly, as a field of a
+    -- constructor application, or through a let binding that is passed only
+    -- to that function. The alternatives of a case and the body of a let
+    -- produce the value of the case or the let.
+    , ceResults :: VarEnv Id
+    -- ^ The variables that hold the result of a call, or a field of such a
+    -- result, with the function called. In IO code the result comes in an
+    -- unboxed tuple.
+    , ceNotes :: SrcNotes
+    -- ^ The source notes around the current expression (see
+    -- 'nestSrcNotes'). They are not related to the calls, but the
+    -- traversal carries them in this environment too.
+    }
+
+-- | The 'CallEnv' at the start of the body of a binding.
+callEnvStart :: CallEnv
+callEnvStart =
+    CallEnv { ceArgOf = Nothing, ceResults = emptyVarEnv, ceNotes = [] }
+
+-- | The function whose result a @case@ on the given scrutinee takes apart.
+scrutCallee :: CallEnv -> CoreExpr -> Maybe Id
+scrutCallee ce scrut =
+    case callHead scrut of
+        Just g -> Just g
+        Nothing ->
+            case stripCastsTicks scrut of
+                Var r -> lookupVarEnv (ceResults ce) r
+                _ -> Nothing
+
+-- | A generated binding, such as a worker @$wfoo@ or a specialization
+-- @$sfoo@, without the prefixes that GHC adds to the name of @foo@.
+stripGenerated :: String -> String
+stripGenerated ('$' : 'w' : rest) = stripGenerated rest
+stripGenerated ('$' : 's' : rest) = stripGenerated rest
+stripGenerated name = name
+
+-- | True if a call to the first function is a call to the second, permitted
+-- one. A worker or a specialization of a function stands for the function.
+-- A specialization of an imported function is defined in the current module,
+-- so the modules are compared only for a name without generated prefixes.
+isCallTo :: Id -> Name -> Bool
+isCallTo g n =
+    stripped == getOccString n
+        && (stripped /= occ
+                || nameModule_maybe (getName g) == nameModule_maybe n)
+
+    where
+
+    occ = getOccString g
+    stripped = stripGenerated occ
+
+-- | The function that a definition only renames, for example @hGetBufSome1@
+-- in @hGetBufSome = hGetBufSome1 `cast` co@. GHC defines an IO function in
+-- this way, and the callers call the renamed function.
+aliasOf :: CoreExpr -> Maybe Id
+aliasOf (Lam v e) | isTyVar v = aliasOf e
+aliasOf (Cast e _) = aliasOf e
+aliasOf (Tick _ e) = aliasOf e
+aliasOf (App e (Type _)) = aliasOf e
+aliasOf (Var v) | isCallHead v = Just v
+aliasOf _ = Nothing
+
+-- | The function that a definition only wraps, for example @hPutBuf2@ in
+-- the unfolding of @hPutBuf1@:
+--
+-- > \h ptr n s -> case hPutBuf2 h ptr n True s of (# s1, _ #) -> (# s1, () #)
+--
+-- A wrapper calls the function and returns its result, or a constructor
+-- application whose arguments are variables or literals. GHC inlines such a
+-- definition, and the callers call the wrapped function.
+wrappedCallee :: CoreExpr -> Maybe Id
+wrappedCallee (Lam _ e) = wrappedCallee e
+wrappedCallee (Cast e _) = wrappedCallee e
+wrappedCallee (Tick _ e) = wrappedCallee e
+wrappedCallee (Case scrut _ _ [ALT_CONSTR(_,_,rhs)])
+    | isTrivialResult rhs = externalCallHead scrut
+wrappedCallee e = externalCallHead e
+
+-- | True if an expression is a variable, a literal or a constructor
+-- application whose arguments are variables or literals.
+isTrivialResult :: CoreExpr -> Bool
+isTrivialResult e =
+    exprIsTrivial e
+        || case collectArgs (stripCastsTicks e) of
+            (Var v, args) ->
+                isJust (isDataConWorkId_maybe v) && all exprIsTrivial args
+            _ -> False
+
+-- | The function that an expression calls, if it is a top-level function.
+externalCallHead :: CoreExpr -> Maybe Id
+externalCallHead e =
+    case callHead e of
+        Just g | isExternalName (getName g) -> Just g
+        _ -> Nothing
+
+-- | The names that stand for a function in a Permit list: its own name, and
+-- the function that its definition renames (see 'aliasOf'). The definition of
+-- a function of the current module is its binding, that of an imported
+-- function is its unfolding. For an imported function, the names also
+-- include the function that the definition wraps (see 'wrappedCallee'), and
+-- the functions that these rename or wrap in turn. For example, @hPutBuf@
+-- renames @hPutBuf1@, which wraps @hPutBuf2@. The arguments are the
+-- top-level bindings and the module of the current module.
+permittedNames
+    :: [(CoreBndr, CoreExpr)] -> Maybe Module -> Name -> CoreM [Name]
+permittedNames allBinds thisModule n =
+    case [e | (v, e) <- allBinds, getName v == n] of
+        e : _ -> return (n : aliasNames e)
+        []
+            | nameModule_maybe n == thisModule -> return [n]
+            | otherwise -> (n :) <$> definedBy [n] n
+
+    where
+
+    aliasNames = maybe [] (\g -> [getName g]) . aliasOf
+
+    renamedOrWrapped e =
+        case aliasOf e of
+            Just g -> Just g
+            Nothing -> wrappedCallee e
+
+    -- The functions that an imported function renames or wraps, and those
+    -- that they rename or wrap in turn. The names already visited stop a
+    -- cycle.
+    definedBy seen m = do
+        i <- lookupId m
+        case maybeUnfoldingTemplate (realIdUnfolding i)
+                >>= renamedOrWrapped of
+            Just g | getName g `notElem` seen ->
+                (getName g :) <$> definedBy (getName g : seen) (getName g)
+            _ -> return []
+
+-- | The names that stand for the functions of the 'PermitCalls' annotation
+-- of a binding (see 'permittedNames'). The names that are not functions are
+-- left out; 'reportInspected' reports them as errors.
+permittedCallNames
+    :: [(CoreBndr, CoreExpr)] -> PERMIT_CALLS_FM -> CoreBndr -> CoreM [Name]
+permittedCallNames allBinds callAnns b =
+    case lookupBinderAnn b callAnns of
+        Nothing -> return []
+        Just (PermitCalls thNames) -> do
+            names <- resolveTHNames thNames
+            let thisModule = nameModule_maybe (getName b)
+            concat
+                <$> mapM (permittedNames allBinds thisModule)
+                        (filter isVarName names)
+
+-- | The top-level bindings without the functions that a binding permits the
+-- calls to. Such a function is not inlined, so its body is not a part of the
+-- binding, and the closure of the binding (see 'binderClosure') stops at it.
+-- The binding itself is kept, even if it permits the calls to itself.
+closureBindings
+    :: [(CoreBndr, CoreExpr)] -> CoreBndr -> [Name] -> [(CoreBndr, CoreExpr)]
+closureBindings allBinds b names =
+    filter (\(v, _) -> v == b || not (any (isCallTo v) names)) allBinds
+
+-- | The callee of a call boundary as shown in a report: a function that a
+-- Permit list can name, qualified with its module, without generated
+-- prefixes. Only such a function is shown. A binder that GHC generates has
+-- an internal name, which has no module. Such a binder is shown only if it is
+-- a worker or a specialization of a function of the current module, such as
+-- @$wfoo@ for @foo@, or the function that such a function renames (see
+-- 'aliasOf'). Other generated binders, such as a floated @lvl@ or a local
+-- function floated to the top level, cannot be named. The arguments are the
+-- external top-level binders that rename a generated binder, the names of the
+-- external top-level binders and the module of the current module.
+calleeDisplayName
+    :: VarEnv Id -> [String] -> Maybe Module -> Id -> Maybe String
+calleeDisplayName renamedBy externalTop thisModule g
+    | Just v <- lookupVarEnv renamedBy g =
+        calleeDisplayName emptyVarEnv externalTop thisModule v
+    | isExternalName name = Just (qualify (nameModule_maybe name))
+    | stripped /= occ && stripped `elem` externalTop =
+        Just (qualify thisModule)
+    | otherwise = Nothing
+
+    where
+
+    name = getName g
+    occ = getOccString g
+    stripped = stripGenerated occ
+    qualify m =
+        maybe "" ((++ ".") . moduleNameString . moduleName) m
+            ++ stripped
+
 -- | Report whether data constructors of interest are case matched or returned
 -- anywhere in the binders, not just case match on entry or construction on
 -- return.
 --
 containsAnns
-    :: DynFlags -> (Name -> Bool) -> Bool -> CoreBind
-    -> [([CoreBind], Context)]
-containsAnns dflags isInteresting boundaryEligible bind =
+    :: DynFlags -> (Name -> Bool) -> Bool -> (Context -> Bool) -> ColdState
+    -> CoreBind -> [([CoreBind], Context)]
+containsAnns dflags isInteresting boundaryEligible dropCold cs0 bind =
     -- 'parents' is the current binder's let-parent chain (extended on entry to
     -- each let). 'lams' holds the binding's own top-level parameters: a @case@
     -- on one of them is a boundary unpack (see 'Context'). It is seeded once,
@@ -210,7 +914,7 @@ containsAnns dflags isInteresting boundaryEligible bind =
                  | otherwise        = emptyVarSet
             -- The body is in return position only for an eligible binding;
             -- there its tail constructions are the unavoidable output repack.
-        in go boundaryEligible lams [b] body
+        in go boundaryEligible lams [b] (coldBody cs0 body) callEnvStart body
     goBind (Rec bs) = bs >>= (\(v, e) -> goBind (NonRec v e))
 
     -- A @case@ scrutinee is a boundary unpack when, after peeling any 'Cast' or
@@ -235,32 +939,48 @@ containsAnns dflags isInteresting boundaryEligible bind =
     -- or nullary (a bare 'Var', e.g. `Nothing`, `[]`). An ordinary variable is
     -- not: even at a boxed type like `Int` it only references a value boxed
     -- elsewhere, so it allocates nothing.
-    dataConHit :: Bool -> [CoreBind] -> Id -> [([CoreBind], Context)]
-    dataConHit inRet parents i
+    dataConHit
+        :: Bool -> CallEnv -> [CoreBind] -> Id -> [([CoreBind], Context)]
+    dataConHit inRet ce parents i
         | Just dcon <- isDataConId_maybe i
-        , isInteresting (getName (dataConTyCon dcon)) = [(parents, Constr inRet i)]
+        , isInteresting (getName (familyTyCon (dataConTyCon dcon))) =
+            [(parents, Constr inRet (ceArgOf ce) (ceNotes ce) i)]
         | otherwise = []
-
-    -- A saturated data-constructor application: its fields are themselves part
-    -- of the returned value when the construction is in return position.
-    isConApp :: CoreExpr -> Bool
-    isConApp (Var i) = isJust (isDataConId_maybe i)
-    isConApp _       = False
 
     -- Like 'dataConHit' but keyed on a binder's /type/ rather than a data
     -- constructor: a scrutiny hit when the case binder's type is an
     -- interesting TyCon. Used for a default-only (or literal) case, which
     -- matches no data constructor, so the type must come from the scrutinee.
-    scrutHit :: [CoreBind] -> Bool -> CoreBndr -> [([CoreBind], Context)]
-    scrutHit parents boundary bndr =
-        case tyConAppTyConPicky_maybe (varType bndr) of
-            Just tycon | isInteresting (getName tycon) ->
-                [(parents, CaseScrut boundary bndr)]
+    -- The type of the binder can be a type synonym, such as @String@.
+    -- 'tyConAppTyCon_maybe' expands it, so the hit names the type that the
+    -- synonym stands for, which is the type that a list can name.
+    scrutHit
+        :: [CoreBind] -> Bool -> Maybe Id -> SrcNotes -> CoreBndr
+        -> [([CoreBind], Context)]
+    scrutHit parents boundary callee notes bndr =
+        case tyConAppTyCon_maybe (varType bndr) of
+            Just tycon | isInteresting (getName (familyTyCon tycon)) ->
+                [(parents, CaseScrut boundary callee notes bndr)]
             _ -> []
+
+    -- Drop the hits in cold code that the caller does not want reported (see
+    -- 'ColdState').
+    emit :: ColdState -> [([CoreBind], Context)] -> [([CoreBind], Context)]
+    emit cs hits
+        | csCold cs = filter (not . dropCold . snd) hits
+        | otherwise = hits
 
     -- The 'Bool' is 'inRet': whether the current position is the binding's
     -- return/tail position, used to flag a construction as an output boundary.
-    go :: Bool -> VarSet -> [CoreBind] -> CoreExpr -> [([CoreBind], Context)]
+    go
+        :: Bool -> VarSet -> [CoreBind] -> ColdState -> CallEnv -> CoreExpr
+        -> [([CoreBind], Context)]
+    go inRet lams parents cs ce e =
+        goE inRet lams parents (coldEnter cs e) ce e
+
+    goE
+        :: Bool -> VarSet -> [CoreBind] -> ColdState -> CallEnv -> CoreExpr
+        -> [([CoreBind], Context)]
 
     -- Match and record the case alternative if it contains a constructor
     -- annotated with "Fuse", and traverse both the scrutinee and the Alt
@@ -269,84 +989,177 @@ containsAnns dflags isInteresting boundaryEligible bind =
     -- stepper lambda passed to an un-inlined imported combinator (such as
     -- 'foldBreak'), which lands in the scrutinee of the outer result-unpacking
     -- @case (# _, _ #)@. The scrutinee is not in return position; each alt
-    -- inherits the case's return position.
-    go inRet lams parents (Case scrut caseBndr _ alts) =
-        let binders =
-                   go False lams parents scrut
+    -- inherits the case's return position. If the scrutinee is the result of
+    -- a call, the case binder and the fields that the alternatives bind are
+    -- results of that call too.
+    goE inRet lams parents cs ce (Case scrut caseBndr _ alts) =
+        let callee = scrutCallee ce scrut
+            altCe =
+                case callee of
+                    Just g ->
+                        ce { ceResults =
+                                extendVarEnvList (ceResults ce)
+                                    [ (v, g)
+                                    | v <- caseBndr
+                                        : concatMap
+                                            (\(ALT_CONSTR(_,bs,_)) -> bs)
+                                            alts
+                                    ]
+                           }
+                    Nothing -> ce
+            binders =
+                   go False lams parents cs ce { ceArgOf = Nothing } scrut
                 ++ (alts >>= (\(ALT_CONSTR(_,_,expr1)) ->
-                                  go inRet lams parents expr1))
+                                  go inRet lams parents cs altCe expr1))
             boundary = isBoundaryScrut lams scrut
             hit =
-                case altsContainsAnn dflags isInteresting alts of
-                    Just x -> [(parents, CaseAlt boundary x)]
+                case altsContainsAnn familyTyCon dflags isInteresting alts of
+                    Just x ->
+                        [(parents, CaseAlt boundary callee (ceNotes ce) x)]
                     -- 'altsContainsAnn' recognizes an interesting type only
                     -- through a matched data constructor. A default-only (or
                     -- literal) case has none, so fall back to the scrutinee's
                     -- type -- otherwise e.g. `case s of _ -> ...` with `s ::
                     -- SPEC` would go unreported.
-                    Nothing -> scrutHit parents boundary caseBndr
-        in hit ++ binders
+                    Nothing ->
+                        scrutHit parents boundary callee (ceNotes ce) caseBndr
+        in emit cs hit ++ binders
 
     -- A construction's fields stay in return position; the arguments of an
     -- ordinary call/jump are consumed inputs, so they leave return position.
-    go inRet lams parents e@(App _ _) =
+    -- An argument may be evaluated later, so it is never cold, unless it is
+    -- passed to a join point parameter that is only called (see
+    -- 'ColdState').
+    goE inRet lams parents cs ce e@(App _ _) =
         let (fun, args) = collectArgs e
             hit = case fun of
-                Var i -> dataConHit inRet parents i
+                Var i -> dataConHit inRet ce parents i
                 _ -> []
-            argRet = inRet && isConApp fun
-        in hit
-            ++ go inRet lams parents fun
-            ++ concatMap (go argRet lams parents) args
+            argRet = inRet && isDataConHead fun
+            argCe = ce { ceArgOf = argCallee (ceArgOf ce) fun }
+            goArg called a
+                | called = goCalled lams parents cs argCe a
+                | otherwise = go argRet lams parents (coldDefer cs) argCe a
+        in emit cs hit
+            ++ go inRet lams parents cs ce fun
+            ++ concat (zipWith goArg (calledArgs (csCalled cs) fun) args)
 
-    go inRet _ parents (Var i) = dataConHit inRet parents i
+    goE inRet _ parents cs ce (Var i) =
+        emit cs (dataConHit inRet ce parents i)
 
-    -- Recursive traversal
-    go inRet lams parents (Let bndr expr1) =
-        goLet lams parents bndr ++ go inRet lams parents expr1
+    -- Recursive traversal. A variable bound to the result of a call holds a
+    -- result of that call.
+    goE inRet lams parents cs ce (Let bndr expr1) =
+        let cs1 =
+                case bndr of
+                    Rec bs -> coldLoops (map fst bs) cs
+                    NonRec _ _ -> cs
+            bodyCe =
+                case bndr of
+                    NonRec v rhs | Just g <- callHead rhs ->
+                        ce { ceResults = extendVarEnv (ceResults ce) v g }
+                    _ -> ce
+        in goLet inRet lams parents cs1 ce expr1 bndr
+            ++ go inRet lams parents cs1 bodyCe expr1
     -- A lambda nested below the top-level parameters (a stepper, join point or
     -- continuation) binds a value produced within the binding, not one handed in
     -- from outside, so it does /not/ extend 'lams'; nor is its body the outer
     -- binding's return, so 'inRet' drops to 'False'. Only the RHS's leading
-    -- lambdas, seeded in 'goBind', are boundary parameters.
-    go _ lams parents (Lam _ expr1) = go False lams parents expr1
-    go inRet lams parents (Cast expr1 _) = go inRet lams parents expr1
+    -- lambdas, seeded in 'goBind', are boundary parameters. The body of a
+    -- value lambda may run later, so it is never cold (see 'ColdState').
+    goE _ lams parents cs ce (Lam b expr1) =
+        go False lams parents (if isId b then coldDefer cs else cs)
+            ce { ceArgOf = Nothing } expr1
+    goE inRet lams parents cs ce (Cast expr1 _) =
+        go inRet lams parents cs ce expr1
 
     -- A 'Tick' (cost-centre, HPC, or debug/source note, present under -prof,
     -- -fhpc, or -g) wraps a sub-expression, which may itself contain matches or
-    -- constructions, so descend into it.
-    go inRet lams parents (Tick _ expr1) = go inRet lams parents expr1
+    -- constructions, so descend into it. The source notes in the ticks are
+    -- the notes of the hits in the sub-expression.
+    goE inRet lams parents cs ce e@(Tick _ _) =
+        let (notes, expr1) = collectSrcNotes e
+            ce1 = ce { ceNotes = nestSrcNotes (ceNotes ce) notes }
+        in go inRet lams parents cs ce1 expr1
 
     -- These carry no sub-expression to traverse.
-    go _ _ _ (Lit _) = []
-    go _ _ _ (Type _) = []
-    go _ _ _ (Coercion _) = []
+    goE _ _ _ _ _ (Lit _) = []
+    goE _ _ _ _ _ (Type _) = []
+    goE _ _ _ _ _ (Coercion _) = []
+
+    -- An argument passed to a join point parameter that is only called is
+    -- not deferred, and neither is the body of a lambda there (see
+    -- 'csCalled').
+    goCalled
+        :: VarSet -> [CoreBind] -> ColdState -> CallEnv -> CoreExpr
+        -> [([CoreBind], Context)]
+    goCalled lams parents cs ce (Lam _ e) =
+        goCalled lams parents cs ce { ceArgOf = Nothing } e
+    goCalled lams parents cs ce (Cast e _) = goCalled lams parents cs ce e
+    goCalled lams parents cs ce (Tick _ e) = goCalled lams parents cs ce e
+    goCalled lams parents cs ce e = go False lams parents cs ce e
 
     -- A let-bound RHS is not the binding's return value (conservatively: we do
     -- not chase a let-bound construction that is later returned through its
-    -- binder), so it is traversed with 'inRet' = 'False'.
-    goLet :: VarSet -> [CoreBind] -> CoreBind -> [([CoreBind], Context)]
-    goLet lams parents bndr@(NonRec _ expr1) = go False lams (bndr : parents) expr1
-    goLet lams parents (Rec bs) =
-        bs >>= (\(b, expr1) -> goLet lams parents $ NonRec b expr1)
+    -- binder), so it is traversed with 'inRet' = 'False'. However, a join
+    -- point is always in tail position, so the result of its body is the
+    -- result of the let, and the body is in return position if the let is.
+    -- For example, a loop returns its result from the body of a join point
+    -- at its exit. The RHS of a join point runs when it is jumped to, but any
+    -- other RHS may be evaluated later, so it is never cold (see
+    -- 'ColdState'). The constructions in a non-recursive RHS are passed to a
+    -- function if the binder is passed only to that function in the body of
+    -- the let.
+    goLet
+        :: Bool -> VarSet -> [CoreBind] -> ColdState -> CallEnv -> CoreExpr
+        -> CoreBind -> [([CoreBind], Context)]
+    goLet inRet lams parents cs ce body lbind =
+        case lbind of
+            NonRec b expr1 -> goRhs b expr1 (soleCallee b body)
+            Rec bs -> bs >>= (\(b, expr1) -> goRhs b expr1 Nothing)
+
+        where
+
+        goRhs b expr1 argOf
+            | isJoinId b =
+                let (_, jbody) = collectNBinders (idJoinArity b) expr1
+                in go inRet lams (NonRec b expr1 : parents) cs
+                    ce { ceArgOf = Nothing } jbody
+            | otherwise =
+                go False lams (NonRec b expr1 : parents) (coldDefer cs)
+                    ce { ceArgOf = argOf } expr1
 
 contextTyConName :: Context -> Maybe Name
-contextTyConName (CaseAlt _ (ALT_CONSTR(DataAlt dcon,_,_))) =
-    Just (getName $ dataConTyCon dcon)
-contextTyConName (CaseAlt _ _) = Nothing
-contextTyConName (CaseScrut _ bndr) =
-    getName <$> tyConAppTyConPicky_maybe (varType bndr)
-contextTyConName (Constr _ con) = getName <$> constrTyCon con
+contextTyConName (CaseAlt _ _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
+    Just (getName $ familyTyCon $ dataConTyCon dcon)
+contextTyConName (CaseAlt _ _ _ _) = Nothing
+contextTyConName (CaseScrut _ _ _ bndr) =
+    getName . familyTyCon <$> tyConAppTyCon_maybe (varType bndr)
+contextTyConName (Constr _ _ _ con) = getName <$> constrTyCon con
 
 -- | Like 'contextTyConName' but yields the fully-qualified @Module.Type@ name
 -- (via 'qualifiedTyConName') used in reports rather than the raw 'Name'.
 contextQualifiedName :: Context -> Maybe String
-contextQualifiedName (CaseAlt _ (ALT_CONSTR(DataAlt dcon,_,_))) =
-    Just (qualifiedTyConName (dataConTyCon dcon))
-contextQualifiedName (CaseAlt _ _) = Nothing
-contextQualifiedName (CaseScrut _ bndr) =
-    qualifiedTyConName <$> tyConAppTyConPicky_maybe (varType bndr)
-contextQualifiedName (Constr _ con) = qualifiedTyConName <$> constrTyCon con
+contextQualifiedName (CaseAlt _ _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
+    Just (qualifiedTyConName (familyTyCon (dataConTyCon dcon)))
+contextQualifiedName (CaseAlt _ _ _ _) = Nothing
+contextQualifiedName (CaseScrut _ _ _ bndr) =
+    qualifiedTyConName . familyTyCon
+        <$> tyConAppTyCon_maybe (varType bndr)
+contextQualifiedName (Constr _ _ _ con) =
+    qualifiedTyConName <$> constrTyCon con
+
+-- | The callee of the call boundary of a hit, if any (see 'Context').
+contextCallee :: Context -> Maybe Id
+contextCallee (CaseAlt _ callee _ _) = callee
+contextCallee (CaseScrut _ callee _ _) = callee
+contextCallee (Constr _ callee _ _) = callee
+
+-- | The source notes of a hit (see 'Context').
+contextSrcNotes :: Context -> SrcNotes
+contextSrcNotes (CaseAlt _ _ notes _) = notes
+contextSrcNotes (CaseScrut _ _ notes _) = notes
+contextSrcNotes (Constr _ _ notes _) = notes
 
 -- | Drop any hit whose TyCon 'Name' is in the given exclusion list.
 filterExcluded
@@ -358,22 +1171,22 @@ filterExcluded excl =
 -- position -- a value being deconstructed. Note this is a /use/ of the value,
 -- not an allocation: the box was allocated elsewhere (see 'isBoxedHit').
 isPatternMatch :: Context -> Bool
-isPatternMatch (CaseAlt _ _)   = True
-isPatternMatch (CaseScrut _ _) = True
-isPatternMatch (Constr _ _)    = False
+isPatternMatch (CaseAlt _ _ _ _)   = True
+isPatternMatch (CaseScrut _ _ _ _) = True
+isPatternMatch (Constr _ _ _ _)    = False
 
 -- | True when the hit is an unavoidable boundary pattern deconstruction.
 isBoundary :: Context -> Bool
-isBoundary (CaseAlt b _)   = b
-isBoundary (CaseScrut b _) = b
-isBoundary (Constr b _)    = b
+isBoundary (CaseAlt b _ _ _)   = b
+isBoundary (CaseScrut b _ _ _) = b
+isBoundary (Constr b _ _ _)    = b
 
 -- | True when the type occurs in a constructing (allocating) position -- a
 -- value being built here.
 isConstruction :: Context -> Bool
-isConstruction (Constr _ _)    = True
-isConstruction (CaseAlt _ _)   = False
-isConstruction (CaseScrut _ _) = False
+isConstruction (Constr _ _ _ _)    = True
+isConstruction (CaseAlt _ _ _ _)   = False
+isConstruction (CaseScrut _ _ _ _) = False
 
 -- | True for unboxed TyCons: unboxed primitives (e.g. 'Int#', 'State#'),
 -- unboxed tuples and unboxed sums.
@@ -395,13 +1208,13 @@ isUnboxedTyCon tycon =
 --
 -- This covers all usage including case scrutiny as well as construction.
 isBoxedHit :: Context -> Bool
-isBoxedHit (CaseAlt _ (ALT_CONSTR(DataAlt dcon,_,_))) =
+isBoxedHit (CaseAlt _ _ _ (ALT_CONSTR(DataAlt dcon,_,_))) =
     not (isUnboxedTyCon (dataConTyCon dcon))
-isBoxedHit (CaseAlt _ _) = True
-isBoxedHit (CaseScrut _ bndr) =
+isBoxedHit (CaseAlt _ _ _ _) = True
+isBoxedHit (CaseScrut _ _ _ bndr) =
     maybe True (not . isUnboxedTyCon)
-        (tyConAppTyConPicky_maybe (varType bndr))
-isBoxedHit (Constr _ con) =
+        (tyConAppTyCon_maybe (varType bndr))
+isBoxedHit (Constr _ _ _ con) =
     case isDataConId_maybe con of
         -- A genuine data-constructor 'Id' is never itself the "bare
         -- reference to something of function type" this guards against
@@ -413,12 +1226,68 @@ isBoxedHit (Constr _ con) =
         Nothing ->
             not (isFunTy (varType con))
             && maybe True (not . isUnboxedTyCon)
-                     (tyConAppTyConPicky_maybe (varType con))
+                     (tyConAppTyCon_maybe (varType con))
 
 -- | Drop the hits that can never represent boxing (see 'isBoxedHit').
 keepBoxedOnly
     :: [([CoreBind], Context)] -> [([CoreBind], Context)]
 keepBoxedOnly = filter (isBoxedHit . snd)
+
+-- | True for a construction of a constructor without fields, such as @True@
+-- or @Nothing@. Such a constructor is a static closure, so building it does
+-- not allocate. A match on such a type still costs a branch, so a match is
+-- not included.
+isNullaryConstruction :: Context -> Bool
+isNullaryConstruction (Constr _ _ _ con) =
+    case isDataConId_maybe con of
+        Just dcon -> dataConRepArity dcon == 0
+        Nothing -> False
+isNullaryConstruction _ = False
+
+-- | True if an expression is a saturated data constructor application whose
+-- arguments are variables, literals, types, coercions or such applications,
+-- under any type lambdas, casts and ticks.
+isStaticConApp :: CoreExpr -> Bool
+isStaticConApp e0 =
+    case collectArgs (stripCastsTicks (snd (collectTyBinders e0))) of
+        (Var v, args)
+            | Just dcon <- isDataConWorkId_maybe v
+            , length (filter isValArg args) == dataConRepArity dcon ->
+                all staticArg args
+        _ -> False
+
+    where
+
+    staticArg a =
+        case stripCastsTicks a of
+            Var _ -> True
+            Lit _ -> True
+            Type _ -> True
+            Coercion _ -> True
+            a1 -> isStaticConApp a1
+
+-- | True for a construction in a top-level binding whose RHS is a static
+-- constructor application (see 'isStaticConApp'), such as @lvl = Right ()@
+-- or a call stack, @lvl = PushCallStack name loc EmptyCallStack@. Its free
+-- variables are top-level bindings, so GHC allocates it statically, once
+-- for the program, and a reference to it does not allocate. The RHS has no
+-- other code, so every construction in it is static.
+isStaticConstruction :: ([CoreBind], Context) -> Bool
+isStaticConstruction ([NonRec _ rhs], Constr _ _ _ _) = isStaticConApp rhs
+isStaticConstruction _ = False
+
+-- | True for a hit on @UnsafeEquality@. CorePrep removes the matches on
+-- @unsafeEqualityProof@, so no code remains for them.
+isUnsafeEqualityHit :: Context -> Bool
+isUnsafeEqualityHit ctx =
+    case contextTyConName ctx of
+        Just n ->
+            getOccString n == "UnsafeEquality"
+                && maybe False
+                    (DL.isSuffixOf "Unsafe.Coerce" . moduleNameString
+                        . moduleName)
+                    (nameModule_maybe n)
+        Nothing -> False
 
 forbidding :: Bool -> UNIQ_FM -> [Name] -> Name -> Bool
 forbidding inspectFused anns names n =
@@ -443,10 +1312,23 @@ showDetailsScrutinize dflags reportMode (binds, Right bndr) =
                 ReportVerbose2 -> showSDoc dflags (ppr $ head binds)
                 _ -> error "showDetailsScrutinize: unreachable"
         tstr =
-            case tyConAppTyConPicky_maybe (varType bndr) of
-                Just tc -> " :: " ++ qualifiedTyConName tc
+            case tyConAppTyCon_maybe (varType bndr) of
+                Just tc -> " :: " ++ qualifiedTyConName (familyTyCon tc)
                 Nothing -> ""
     in listPath dflags binds ++ ": " ++ vstr ++ tstr
+
+-- | Show a hit for the detailed report, followed by its source notes.
+showHitDetails :: DynFlags -> ReportMode -> ([CoreBind], Context) -> String
+showHitDetails dflags reportMode (bs, ctx) =
+    let details =
+            case ctx of
+                CaseAlt _ _ _ alt ->
+                    showDetailsScrutinize dflags reportMode (bs, Left alt)
+                CaseScrut _ _ _ v ->
+                    showDetailsScrutinize dflags reportMode (bs, Right v)
+                Constr _ _ _ con ->
+                    showDetailsConstr dflags reportMode (bs, con)
+    in details ++ showSrcNotes (contextSrcNotes ctx)
 
 -------------------------------------------------------------------------------
 -- Inspect pattern matches and constructions
@@ -477,14 +1359,118 @@ data NormInspect = NormInspect
     -- ^ The directive rendered for the detailed report banner.
     }
 
+-- | Throw an exception if a list names a data constructor or a function. Such
+-- a name would match nothing, so the list would not forbid or permit what the
+-- reader expects. The arguments are the name of the annotated binder, the
+-- annotation and the names of the list.
+checkNames :: String -> String -> [Name] -> CoreM ()
+checkNames bndrName label names = do
+    rejectNames bndrName label "data constructor(s)"
+        "list the type instead, for example ''Int, not 'I#."
+        (filter isDataConName names)
+    rejectNames bndrName label "function(s)"
+        ("list the functions in a PermitCalls annotation, which permits "
+            ++ "the pattern matches and the constructions at their calls.")
+        (filter isVarName names)
+
+-- | Throw an exception for the names of a list that match nothing, if there
+-- are any. The arguments are the name of the annotated binder, the
+-- annotation, what the names are, a hint to fix the list, and the names.
+rejectNames :: String -> String -> String -> String -> [Name] -> CoreM ()
+rejectNames _ _ _ _ [] = return ()
+rejectNames bndrName label what hint bad =
+    liftIO $ throwGhcExceptionIO $ ProgramError $
+        "fusion-plugin: " ++ bndrName ++ ": " ++ label ++ " lists "
+            ++ what ++ " ["
+            ++ DL.intercalate ", " (map qualifiedName bad)
+            ++ "]; " ++ hint
+
+-- | The type constructors of type names, 'Nothing' for a name that does not
+-- name a type constructor. The plugin looks up an imported name in the
+-- interfaces, and a name of the current module in its type constructors,
+-- which are the first argument.
+lookupTyCons :: [TyCon] -> [Name] -> CoreM [(Name, Maybe TyCon)]
+lookupTyCons localTyCons names = do
+    thisModule <- getModule
+    mapM (look thisModule) names
+
+    where
+
+    look thisModule n
+        | nameIsLocalOrFrom thisModule n =
+            return (n, DL.find ((== n) . getName) localTyCons)
+        | otherwise = do
+            thing <- lookupThing n
+            return
+                ( n
+                , case thing of
+                    ATyCon tc -> Just tc
+                    _ -> Nothing
+                )
+
+-- | 'checkNames' for a list of pattern matches or constructions, and also
+-- throw an exception if the list names a type that never occurs in the
+-- positions that the plugin inspects:
+--
+-- * a type synonym or a type family, because the Core has the type that it
+--   stands for;
+-- * a newtype in a list of constructions, because constructing it is a cast
+--   in the Core. A list of pattern matches can name a newtype, because a
+--   @case@ that only evaluates a value of the newtype, such as an IO action,
+--   is a match on it. A class is not rejected, because GHC represents the
+--   dictionary of a class with one method as a newtype in some versions and
+--   not in others, for example 'IP';
+-- * an unboxed type without the @inspect-unboxed@ option, because the
+--   report leaves out the unboxed types.
+--
+-- The arguments are the type constructors of the current module, whether
+-- @inspect-unboxed@ is on, the name of the annotated binder, the annotation,
+-- whether the list is a list of constructions, and the names of the list.
+checkTypeNames
+    :: [TyCon] -> Bool -> String -> String -> Bool -> [Name] -> CoreM ()
+checkTypeNames
+        localTyCons inspectUnboxed bndrName label constructions names = do
+    checkNames bndrName label names
+    found <-
+        lookupTyCons localTyCons
+            (filter (\n -> not (isVarName n || isDataConName n)) names)
+    let with p = [n | (n, Just tc) <- found, p tc]
+    rejectNames bndrName label "type synonym(s) or type family(s)"
+        "list the type that it stands for, for example ''[] for String."
+        (with (\tc -> isTypeSynonymTyCon tc || isTypeFamilyTyCon tc))
+    when constructions $
+        rejectNames bndrName label "newtype(s)"
+            ("constructing a newtype is a cast in Core; list the type that "
+                ++ "it wraps.")
+            (with (\tc -> isNewTyCon tc && not (isClassTyCon tc)))
+    unless inspectUnboxed $
+        rejectNames bndrName label "unboxed type(s)"
+            ("the report includes the unboxed types only with the "
+                ++ "inspect-unboxed option.")
+            (with isUnboxedTyCon)
+
+-- | 'checkNames' for a type class list, and also throw an exception if the
+-- list names a type that is not a class, which would match nothing. The
+-- first argument is the type constructors of the current module.
+checkClassNames :: [TyCon] -> String -> String -> [Name] -> CoreM ()
+checkClassNames localTyCons bndrName label names = do
+    checkNames bndrName label names
+    found <- lookupTyCons localTyCons names
+    rejectNames bndrName label "type(s) that are not classes"
+        "list a class, for example ''Num."
+        [n | (n, tc) <- found, not (maybe False isClassTyCon tc)]
+
 -- | Normalize an 'InspectPatternMatches' directive. All of its constructors
 -- act on the scrutinizing (pattern-match) position.
 normPatternMatches
-    :: Bool -> UNIQ_FM -> InspectPatternMatches -> CoreM NormInspect
-normPatternMatches inspectFused anns d = do
+    :: [TyCon] -> Bool -> String -> Bool -> UNIQ_FM -> InspectPatternMatches
+    -> CoreM NormInspect
+normPatternMatches localTyCons inspectUnboxed bndrName inspectFused anns d = do
     (interesting, excl, explicit, permit, banner) <- case d of
         ForbidPatternMatches thNames -> do
             names <- resolveTHNames thNames
+            checkTypeNames localTyCons inspectUnboxed bndrName
+                "ForbidPatternMatches" False names
             return
                 ( forbidding inspectFused anns names
                 , []
@@ -493,11 +1479,13 @@ normPatternMatches inspectFused anns d = do
                 , "ForbidPatternMatches " ++ show thNames
                 )
         PermitPatternMatches thAllow -> do
-            allowed <- resolveTHNames thAllow
+            types <- resolveTHNames thAllow
+            checkTypeNames localTyCons inspectUnboxed bndrName
+                "PermitPatternMatches" False types
             return
                 ( const True
-                , allowed
-                , allowed
+                , types
+                , types
                 , Just ("PermitPatternMatches", thAllow)
                 , "PermitPatternMatches " ++ show thAllow
                 )
@@ -514,11 +1502,14 @@ normPatternMatches inspectFused anns d = do
 -- | Normalize an 'InspectConstructions' directive. All of its constructors act
 -- on the constructing (allocating) position.
 normConstructions
-    :: Bool -> UNIQ_FM -> InspectConstructions -> CoreM NormInspect
-normConstructions inspectFused anns d = do
+    :: [TyCon] -> Bool -> String -> Bool -> UNIQ_FM -> InspectConstructions
+    -> CoreM NormInspect
+normConstructions localTyCons inspectUnboxed bndrName inspectFused anns d = do
     (interesting, excl, explicit, permit, banner) <- case d of
         ForbidConstructions thNames -> do
             names <- resolveTHNames thNames
+            checkTypeNames localTyCons inspectUnboxed bndrName
+                "ForbidConstructions" True names
             return
                 ( forbidding inspectFused anns names
                 , []
@@ -527,11 +1518,13 @@ normConstructions inspectFused anns d = do
                 , "ForbidConstructions " ++ show thNames
                 )
         PermitConstructions thAllow -> do
-            allowed <- resolveTHNames thAllow
+            types <- resolveTHNames thAllow
+            checkTypeNames localTyCons inspectUnboxed bndrName
+                "PermitConstructions" True types
             return
                 ( const True
-                , allowed
-                , allowed
+                , types
+                , types
                 , Just ("PermitConstructions", thAllow)
                 , "PermitConstructions " ++ show thAllow
                 )
@@ -564,7 +1557,7 @@ consumedFusibleTyCons fuseAnns e0 =
 
     fusibleRef i
         | Nothing <- isDataConId_maybe i
-        , Just tc <- tyConAppTyConPicky_maybe (varType i)
+        , Just tc <- tyConAppTyCon_maybe (varType i)
         , isJust (lookupUFM fuseAnns (getName tc)) = unitUniqSet tc
         | otherwise = emptyUniqSet
 
@@ -600,32 +1593,74 @@ consumedFusibleTyCons fuseAnns e0 =
 -- fired -- so the caller can dump the Core for it without counting it as a
 -- violation.
 reportInspected
-    :: DynFlags -> ReportMode -> Bool -> Bool -> Bool -> UNIQ_FM
-    -> INSPECT_PM_FM -> INSPECT_CONSTR_FM
-    -> [(CoreBndr, CoreExpr)] -> CoreBind -> CoreM (Int, Bool)
+    :: DynFlags -> ReportMode -> Bool -> Bool -> Bool -> [TyCon] -> UNIQ_FM
+    -> INSPECT_PM_FM -> INSPECT_CONSTR_FM -> PERMIT_CALLS_FM
+    -> [(CoreBndr, CoreExpr)] -> [(CoreBndr, CoreExpr)] -> CoreBind
+    -> CoreM (Int, Bool)
 reportInspected
         dflags reportMode inspectFused inspectUnboxed inspectBoundaries
-        anns pmAnns constrAnns allBinds (NonRec b _)
+        localTyCons anns pmAnns constrAnns callAnns allBinds closureBinds
+        (NonRec b _)
     | subsumedBySameName allBinds b = return (0, False)
     | otherwise = do
-        n1 <- maybe (return 0)
-                (\d -> normPatternMatches inspectFused anns d >>= go)
+        calls <- permitCalls (lookupBinderAnn b callAnns)
+        (n1, used1) <- maybe (return (0, []))
+                (\d ->
+                    normPatternMatches localTyCons inspectUnboxed
+                        (binderDisplayName b) inspectFused anns d
+                        >>= go calls)
                 (lookupBinderAnn b pmAnns)
-        (n2, advised) <- maybe (return (0, False))
+        ((n2, used2), advised) <- maybe (return ((0, []), False))
                 (\d -> do
-                    ni <- normConstructions inspectFused anns d
-                    r <- go ni
+                    ni <- normConstructions localTyCons inspectUnboxed
+                            (binderDisplayName b) inspectFused anns d
+                    r <- go calls ni
                     -- Advisory only: references to fusible values that fusion
                     -- would try to inline away. Not counted as a violation, but
                     -- the returned flag lets the caller dump the Core for it.
                     adv <- warnConsumedFusible ni
                     return (r, adv))
                 (lookupBinderAnn b constrAnns)
+        warnStaleCalls (filter (`notElem` (used1 ++ used2)) calls)
         return (n1 + n2, advised)
 
     where
 
-    go ni = do
+    bndrName = binderDisplayName b
+
+    -- The functions of the 'PermitCalls' annotation of the binding. Throw an
+    -- exception if the annotation does not list any function, or if it lists
+    -- a name that is not a function.
+    permitCalls Nothing = return []
+    permitCalls (Just (PermitCalls thNames)) = do
+        names <- resolveTHNames thNames
+        let hint = "list a function, for example 'hGetBuf."
+            failWith problem =
+                liftIO $ throwGhcExceptionIO $ ProgramError $
+                    "fusion-plugin: " ++ bndrName ++ ": " ++ problem
+        when (null names) $
+            failWith "PermitCalls does not list any function."
+        rejectNames bndrName "PermitCalls" "data constructor(s)" hint
+            (filter isDataConName names)
+        rejectNames bndrName "PermitCalls" "type(s)" hint
+            (filter (\n -> not (isVarName n || isDataConName n)) names)
+        return names
+
+    -- Warn about the functions of the 'PermitCalls' annotation without any
+    -- hit at their calls, in pattern matches or in constructions.
+    warnStaleCalls stale =
+        unless (null stale) $
+            putMsgS $ "fusion-plugin: " ++ bndrName
+                ++ ": redundant PermitCalls entries (safe to remove): ["
+                ++ DL.intercalate ", " (map qualifiedName stale)
+                ++ "]"
+
+    -- Returns the number of violations, 0 or 1, and the functions of
+    -- 'calls' that have a hit at their calls. The functions apply to a
+    -- Forbid list too, so that a forbidden type is allowed at their calls.
+    go calls ni = do
+        functions <-
+            mapM (\n -> (,) n <$> permittedNames allBinds thisModule n) calls
         let isInteresting = niInteresting ni
             exclusion = niExclusion ni
             explicit = niExplicit ni
@@ -634,10 +1669,28 @@ reportInspected
                    inspectUnboxed
                 || isBoxedHit ctx
                 || maybe False (`elem` explicit) (contextTyConName ctx)
-        let allHits = filter (inPosition . snd)
+            -- With a Permit list, the hits that cost nothing at run time are
+            -- not reported, except the Fuse types.
+            permit = isJust (niPermit ni)
+            isFuseHit ctx =
+                maybe False (isJust . lookupUFM anns) (contextTyConName ctx)
+            dropZeroCost ctx = permit && not (isFuseHit ctx)
+            isZeroCost hit@(_, ctx) =
+                dropZeroCost ctx
+                    && (isNullaryConstruction ctx
+                            || isStaticConstruction hit
+                            || isUnsafeEqualityHit ctx)
+            -- The hits to report. The hits in cold code are left out if
+            -- 'cold' is 'True', the other hits that cost nothing at run time
+            -- if 'zeroCost' is 'True', and the hits at the boundary of the
+            -- binding if 'boundary' is 'True'. The explanation of the
+            -- redundant entries uses the hits that are not left out.
+            hitsWith cold zeroCost boundary =
+                filter (inPosition . snd)
+                    $ filter (\hit -> not (zeroCost && isZeroCost hit))
                     $ filter keep
                     $ filter (\(_, ctx) ->
-                                  inspectBoundaries || not (isBoundary ctx))
+                                  not (boundary && isLeftOutBoundary ctx))
                     -- Boundary detection runs on every closure member, worker
                     -- included -- not just the wrapper. A sum-typed argument is
                     -- not W/W-unpacked, so its boundary unpack lands in the
@@ -646,32 +1699,89 @@ reportInspected
                     $ concatMap
                         (\(v, e) ->
                             containsAnns dflags isInteresting
-                                (boundaryEligibleBinder allBinds b v e)
+                                (boundaryEligibleBinder closureBinds b v e)
+                                dropZeroCost
+                                (memberColdState (cold && permit) hot loops v)
                                 (NonRec v e))
-                        (binderClosure allBinds b)
-            results = filterExcluded exclusion allHits
-        warnStalePermitted ni allHits
+                        (binderClosure closureBinds b)
+        let allHits = hitsWith True True True
+            -- The hits at the call boundaries of the permitted functions are
+            -- allowed, except the Fuse types. The types at the boundary of a
+            -- polymorphic function, such as 'lazy', depend on the caller. If
+            -- fusion fails before the call, a Step can be passed to 'lazy',
+            -- and it must not be hidden by an entry that was added for
+            -- another type (see design/inspection-annotations.md).
+            permittedCall (_, ctx) =
+                not (isFuseHit ctx)
+                    && maybe False
+                        (\g -> any (isCallTo g) (concatMap snd functions))
+                        (contextCallee ctx)
+            results =
+                filter (not . permittedCall) (filterExcluded exclusion allHits)
+            boxedHits =
+                if inspectUnboxed then allHits else keepBoxedOnly allHits
+            callsTo names (_, ctx) =
+                not (isFuseHit ctx)
+                    && maybe False (\g -> any (isCallTo g) names)
+                        (contextCallee ctx)
+        warnStalePermitted ni allHits (hitsWith False False False)
+        when (isVerbose reportMode) $
+            mapM_
+                (\(n, names) ->
+                    explainPermitted "PermitCalls" n
+                        (filter (callsTo names) boxedHits))
+                functions
+        case niPermit ni of
+            Just (label, _) | isVerbose reportMode ->
+                mapM_
+                    (\n ->
+                        explainPermitted label n
+                            (filter ((== Just n) . contextTyConName . snd)
+                                boxedHits))
+                    explicit
+            _ -> return ()
+        let callees = mapMaybe (contextCallee . snd) boxedHits
+            used =
+                [ n
+                | (n, names) <- functions
+                , or [isCallTo c m | c <- callees, m <- names]
+                ]
         if null results
-        then return 0
+        then return (0, used)
         else do
             case reportMode of
                 ReportSilent -> terse ni results
                 ReportWarn -> terse ni results
                 _ -> detailed ni results
-            return 1
+            return (1, used)
+
+    thisModule = nameModule_maybe (getName b)
+
+    -- A hit at the boundary of the binding, which is not reported without
+    -- the inspect-boundaries option (see 'Context').
+    isLeftOutBoundary ctx = not inspectBoundaries && isBoundary ctx
+
+    -- Evaluated only with a Permit list.
+    hot = hotMembers closureBinds b
+    loops = closureLoops closureBinds b
 
     -- Warn about "permit" (allowlist) entries that never occur in the
     -- binding, so that stale types can be pruned from the permit list. The
     -- predicate for these directives is @const True@, so 'allHits' holds
     -- every (allocating) type occurrence in the relevant position(s).
-    warnStalePermitted ni allHits =
+    -- With verbose=2 and above, the reason is printed for each stale type
+    -- (see 'explainStale'). 'everyHit' holds the hits that are not left out
+    -- as cold, as costing nothing at run time or as at the boundary of the
+    -- binding.
+    warnStalePermitted ni allHits everyHit =
         case niPermit ni of
             Nothing -> return ()
-            Just (label, thAllow) -> do
-                allowed <- resolveTHNames thAllow
-                let hits = if inspectUnboxed then allHits else keepBoxedOnly allHits
+            Just (label, _) -> do
+                let boxed hs =
+                        if inspectUnboxed then hs else keepBoxedOnly hs
+                    hits = boxed allHits
                     present = mapMaybe (contextTyConName . snd) hits
-                    stale = filter (`notElem` present) allowed
+                    stale = filter (`notElem` present) (niExplicit ni)
                 unless (null stale) $
                     putMsgS $ "fusion-plugin: "
                             ++ binderDisplayName b
@@ -679,6 +1789,43 @@ reportInspected
                             ++ " entries (safe to remove): ["
                             ++ DL.intercalate ", " (map qualifiedName stale)
                             ++ "]"
+                when (isVerbose reportMode) $
+                    mapM_ (explainStale (boxed everyHit)) stale
+
+    -- With verbose=2 and above, print the hits that an entry of a Permit
+    -- list permits, with their source notes, so that the user can find the
+    -- code that needs the entry. A function entry permits the hits at the
+    -- calls to the function.
+    explainPermitted label n hits =
+        unless (null hits) $ do
+            putMsgS $ "fusion-plugin: " ++ binderDisplayName b
+                ++ ": the " ++ label ++ " entry " ++ qualifiedName n
+                ++ " permits:"
+            putMsgS $ DL.intercalate "\n" $ DL.nub
+                $ map (("    " ++) . showHitDetails dflags reportMode) hits
+
+    -- Print why a type in a Permit list is redundant. Either it does not
+    -- occur, or it occurs only in hits that are not reported, which are
+    -- listed with the reason that each is left out.
+    explainStale everyHit n =
+        let ofType = filter ((== Just n) . contextTyConName . snd) everyHit
+            reason hit@(_, ctx)
+                | isLeftOutBoundary ctx = "at the boundary of the binding"
+                | isUnsafeEqualityHit ctx = "UnsafeEquality"
+                | isNullaryConstruction ctx = "nullary construction"
+                | isStaticConstruction hit = "static closure"
+                | otherwise = "in cold code"
+            showHit hit =
+                "    " ++ reason hit ++ ": "
+                    ++ showHitDetails dflags reportMode hit
+            start = "fusion-plugin: " ++ binderDisplayName b ++ ": "
+                    ++ qualifiedName n
+        in if null ofType
+           then putMsgS $ start ++ " does not occur in the Core"
+           else do
+                putMsgS $ start
+                    ++ " occurs only where it is not reported:"
+                putMsgS $ DL.intercalate "\n" $ DL.nub $ map showHit ofType
 
     -- Returns 'True' if any consumed-but-not-constructed fusible type was
     -- reported, so the caller can dump the Core even though this is not a
@@ -687,7 +1834,7 @@ reportInspected
         let excluded = niExclusion ni
             tycons = DL.nub
                    $ concatMap (consumedFusibleTyCons anns . snd)
-                               (binderClosure allBinds b)
+                               (binderClosure closureBinds b)
             reported = filter ((`notElem` excluded) . getName) tycons
         unless (null reported) $
             putMsgS $ "fusion-plugin: "
@@ -698,88 +1845,110 @@ reportInspected
                     ++ "]"
         return (not (null reported))
 
+    -- The hits at the call boundaries of top-level and imported functions are
+    -- listed for each function, so that the user can see which call causes
+    -- them, and permit the function if the call cannot be inlined.
     terse ni results =
-        let names = DL.nub (mapMaybe (contextQualifiedName . snd) results)
+        let externalTop =
+                [ getOccString v
+                | (v, _) <- allBinds
+                , isExternalName (getName v)
+                ]
+            renamedBy =
+                mkVarEnv
+                    [ (g, v)
+                    | (v, e) <- allBinds
+                    , isExternalName (getName v)
+                    , Just g <- [aliasOf e]
+                    , not (isExternalName (getName g))
+                    ]
+            calleeOf =
+                (>>= calleeDisplayName renamedBy externalTop thisModule)
+                    . contextCallee . snd
+            names hits =
+                "[" ++ DL.intercalate ", "
+                    (DL.nub (mapMaybe (contextQualifiedName . snd) hits))
+                    ++ "]"
+            plain = filter (not . isJust . calleeOf) results
+            callees = DL.sort (DL.nub (mapMaybe calleeOf results))
+            atCalls c =
+                "at the calls to " ++ c ++ ": "
+                    ++ names (filter ((== Just c) . calleeOf) results)
+            parts = [names plain | not (null plain)] ++ map atCalls callees
         in putMsgS $ "fusion-plugin: "
                    ++ binderDisplayName b
-                   ++ ": found " ++ niForbidLabel ni ++ " ["
-                   ++ DL.intercalate ", " names ++ "]"
+                   ++ ": found " ++ niForbidLabel ni ++ " "
+                   ++ DL.intercalate "; " parts
 
     detailed ni results = do
         putMsgS $ "fusion-plugin: "
                 ++ binderDisplayName b
                 ++ ": inspecting (" ++ niBanner ni ++ ")..."
-        let getAlts x =
-                case x of
-                    (bs, CaseAlt _ alt) -> Just (bs, Left alt)
-                    (bs, CaseScrut _ bndr) -> Just (bs, Right bndr)
-                    _ -> Nothing
-            patternMatches = mapMaybe getAlts results
+        let patternMatches = filter (isPatternMatch . snd) results
             uniqBinders =
                 DL.nub (map (getNonRecBinder . head . fst) patternMatches)
-
-            getConstrs x =
-                case x of
-                    (bs, Constr _ con) -> Just (bs, con)
-                    _ -> Nothing
-            constrs = mapMaybe getConstrs results
+            constrs = filter (isConstruction . snd) results
             uniqConstr = DL.nub (map (getNonRecBinder . head . fst) constrs)
 
         showInfo b dflags reportMode "SCRUTINIZE"
-            uniqBinders patternMatches showDetailsScrutinize
+            uniqBinders patternMatches showHitDetails
         showInfo b dflags reportMode "CONSTRUCT"
-            uniqConstr constrs showDetailsConstr
-reportInspected _ _ _ _ _ _ _ _ _ (Rec _) =
+            uniqConstr constrs showHitDetails
+reportInspected _ _ _ _ _ _ _ _ _ _ _ _ (Rec _) =
     error "reportInspected: expecting only NonRec binders"
 
 -------------------------------------------------------------------------------
 -- Inspect the presence/absence of type classes in a binding's Core
 -------------------------------------------------------------------------------
 
--- | Collect the class 'TyCon's appearing anywhere in the Core of a binding. A
--- type class manifests in Core as a dictionary; its type has the class 'TyCon'
--- at the head (see 'isClassTyCon'). We gather the 'TyCon's mentioned by the
--- type of every 'Var', binder, case scrutinee and 'Type' node in the RHS and
--- keep those that are classes.
-classTyConsInBind :: CoreBind -> [TyCon]
-classTyConsInBind bind =
-    nonDetEltsUniqSet (goBind bind)
+-- | Collect the class 'TyCon's appearing in the Core of a binding outside
+-- cold code (see 'ColdState'). A type class manifests in Core as a
+-- dictionary; its type has the class 'TyCon' at the head (see
+-- 'isClassTyCon'). We gather the 'TyCon's mentioned by the type of every
+-- 'Var', binder, case scrutinee and 'Type' node in the RHS and keep those
+-- that are classes.
+classTyConsInBind :: ColdState -> CoreBind -> [TyCon]
+classTyConsInBind cs bind =
+    nonDetEltsUniqSet (mkUniqSet (map fst (classUsesInBind cs bind)))
+
+-- | Like 'classTyConsInBind', but each class 'TyCon' comes with the source
+-- notes of the place where it occurs (see 'nestSrcNotes'), once for each
+-- occurrence.
+classUsesInBind :: ColdState -> CoreBind -> [(TyCon, SrcNotes)]
+classUsesInBind cs bind = goBind bind
 
     where
 
-    fromType t = filterUniqSet isClassTyCon (tyConsOfType t)
+    fromType ns t =
+        [ (tc, ns)
+        | tc <- nonDetEltsUniqSet (tyConsOfType t)
+        , isClassTyCon tc
+        ]
 
-    go (Var i) = fromType (varType i)
-    go (Lit _) = emptyUniqSet
-    go (App e1 e2) = go e1 `unionUniqSets` go e2
-    go (Lam b e) = fromType (varType b) `unionUniqSets` go e
-    go (Let b e) = goBind b `unionUniqSets` go e
-    go (Case e b t alts) =
-        go e
-            `unionUniqSets` fromType (varType b)
-            `unionUniqSets` fromType t
-            `unionUniqSets` unionManyUniqSets (map goAlt alts)
-    go (Cast e _) = go e
-    go (Tick _ e) = go e
-    go (Type t) = fromType t
-    go (Coercion _) = emptyUniqSet
+    fromItem (_, ns, Left v) = fromType ns (varType v)
+    fromItem (_, ns, Right t) = fromType ns t
 
-    goAlt (ALT_CONSTR(_,bs,e)) =
-        unionManyUniqSets (map (fromType . varType) bs) `unionUniqSets` go e
+    goRhs b e
+        | csCold cs = []
+        | otherwise =
+            let (bs, body) = collectBinders e
+            in concatMap (fromType [] . varType) (b : bs)
+                ++ concatMap fromItem (nonColdItems cs body)
 
-    goBind (NonRec b e) = fromType (varType b) `unionUniqSets` go e
-    goBind (Rec bs) =
-        unionManyUniqSets
-            (map (\(b, e) -> fromType (varType b) `unionUniqSets` go e) bs)
+    goBind (NonRec b e) = goRhs b e
+    goBind (Rec bs) = concatMap (uncurry goRhs) bs
 
 -- | Build the "isInteresting" predicate over class 'Name's for a given
 -- 'InspectTypeClasses' directive.
-inspectClassPredicate :: InspectTypeClasses -> CoreM (Name -> Bool)
-inspectClassPredicate (ForbidTypeClasses thNames) = do
+inspectClassPredicate
+    :: [TyCon] -> String -> InspectTypeClasses -> CoreM (Name -> Bool)
+inspectClassPredicate localTyCons bndrName (ForbidTypeClasses thNames) = do
     names <- resolveTHNames thNames
+    checkClassNames localTyCons bndrName "ForbidTypeClasses" names
     return (\n -> n `elem` names)
-inspectClassPredicate (PermitTypeClasses thAllow) = do
+inspectClassPredicate localTyCons bndrName (PermitTypeClasses thAllow) = do
     allowed <- resolveTHNames thAllow
+    checkClassNames localTyCons bndrName "PermitTypeClasses" allowed
     return (\n -> n `notElem` allowed)
 
 -- | If the given top level bind's own binder carries an 'InspectTypeClasses'
@@ -790,11 +1959,13 @@ inspectClassPredicate (PermitTypeClasses thAllow) = do
 reportInspectedClasses
     :: DynFlags
     -> ReportMode
+    -> [TyCon]
     -> INSPECT_CLASSES_FM
     -> [(CoreBndr, CoreExpr)]
     -> CoreBind
     -> CoreM Int
-reportInspectedClasses dflags reportMode classAnns allBinds (NonRec b _) =
+reportInspectedClasses
+        dflags reportMode localTyCons classAnns allBinds (NonRec b _) =
     case lookupBinderAnn b classAnns of
         Just ispec | not (subsumedBySameName allBinds b) -> go ispec
         _ -> return 0
@@ -802,12 +1973,30 @@ reportInspectedClasses dflags reportMode classAnns allBinds (NonRec b _) =
     where
 
     go ispec = do
-        isInteresting <- inspectClassPredicate ispec
-        let allClasses = concatMap
-                         (\(v, e) -> classTyConsInBind (NonRec v e))
+        isInteresting <-
+            inspectClassPredicate localTyCons (binderDisplayName b) ispec
+        -- With a Permit list, the classes in cold code are not reported.
+        let permit =
+                case ispec of
+                    PermitTypeClasses _ -> True
+                    ForbidTypeClasses _ -> False
+            coldState = memberColdState permit hot loops
+            classUses = concatMap
+                         (\(v, e) ->
+                             classUsesInBind (coldState v) (NonRec v e))
                          (binderClosure allBinds b)
+            allClasses = nonDetEltsUniqSet (mkUniqSet (map fst classUses))
             hits = filter (isInteresting . getName) allClasses
         warnStalePermitted ispec allClasses
+        case ispec of
+            PermitTypeClasses _ | isVerbose reportMode ->
+                mapM_
+                    (\tc ->
+                        explainUses classUses tc
+                            $ "the PermitTypeClasses entry "
+                                ++ qualifiedTyConName tc ++ " permits:")
+                    (filter (not . isInteresting . getName) allClasses)
+            _ -> return ()
         if null hits
         then return 0
         else do
@@ -819,7 +2008,26 @@ reportInspectedClasses dflags reportMode classAnns allBinds (NonRec b _) =
                             ++ binderDisplayName b
                             ++ ": inspecting (" ++ showSDoc dflags (ppr ispec) ++ ")..."
                     report ispec hits
+                    mapM_
+                        (\tc ->
+                            explainUses classUses tc
+                                $ qualifiedTyConName tc ++ " occurs:")
+                        hits
             return 1
+
+    hot = hotMembers allBinds b
+    loops = closureLoops allBinds b
+
+    -- With verbose=2 and above, print the source notes of the places where a
+    -- class occurs, if the Core has source notes.
+    explainUses classUses tc header =
+        let notes = DL.nub [ns | (t, ns) <- classUses, t == tc, not (null ns)]
+        in unless (null notes) $ do
+            putMsgS $ "fusion-plugin: " ++ binderDisplayName b ++ ": "
+                ++ header
+            putMsgS $ DL.intercalate "\n"
+                $ map (\ns -> "    " ++ qualifiedTyConName tc
+                                ++ showSrcNotes ns) notes
 
     report _ hits =
         let names = DL.nub (map qualifiedTyConName hits)
@@ -829,18 +2037,34 @@ reportInspectedClasses dflags reportMode classAnns allBinds (NonRec b _) =
                    ++ DL.intercalate ", " names ++ "]"
 
     -- Warn about 'PermitTypeClasses' entries that never occur in the binding,
-    -- so that stale classes can be pruned from the permit list.
+    -- so that stale classes can be pruned from the permit list. With
+    -- verbose=2 and above, print for each whether it occurs in cold code.
     warnStalePermitted (PermitTypeClasses thAllow) allClasses = do
         allowed <- resolveTHNames thAllow
         let present = map getName allClasses
             stale = filter (`notElem` present) allowed
+            everyClass =
+                map getName
+                    $ concatMap
+                        (\(v, e) ->
+                            classTyConsInBind
+                                (memberColdState False hot loops v)
+                                (NonRec v e))
+                        (binderClosure allBinds b)
+            explain n =
+                putMsgS $ "fusion-plugin: " ++ binderDisplayName b ++ ": "
+                    ++ qualifiedName n
+                    ++ if n `elem` everyClass
+                       then " occurs only in cold code"
+                       else " does not occur in the Core"
         unless (null stale) $
             putMsgS $ "fusion-plugin: "
                     ++ binderDisplayName b
                     ++ ": redundant PermitTypeClasses entries (safe to remove): ["
                     ++ DL.intercalate ", " (map qualifiedName stale) ++ "]"
+        when (isVerbose reportMode) $ mapM_ explain stale
     warnStalePermitted _ _ = return ()
-reportInspectedClasses _ _ _ _ (Rec _) =
+reportInspectedClasses _ _ _ _ _ (Rec _) =
     error "reportInspectedClasses: expecting only NonRec binders"
 
 -------------------------------------------------------------------------------
@@ -966,6 +2190,8 @@ data InspectAnns = InspectAnns
     , iaClasses        :: INSPECT_CLASSES_FM
     , iaSizes          :: MAX_CORE_SIZE_FM
     , iaDumps          :: DUMP_CORE_FM
+    , iaCalls          :: PERMIT_CALLS_FM
+    , iaChecks         :: CHECK_FUSION_FM
     }
 
 -- binderAnnKeys is shared with lookupBinderAnn and this function so that both
@@ -981,12 +2207,13 @@ failOnUnmatchedAnns dflags pkgName modName allTopBinds allBinds anns = do
             filter (`notElem` candidateKeys) $ DL.nub
                 ( Map.keys (iaPatternMatches anns)
                ++ Map.keys (iaConstructions anns) ++ Map.keys (iaClasses anns)
-               ++ Map.keys (iaSizes anns) ++ Map.keys (iaDumps anns) )
+               ++ Map.keys (iaSizes anns) ++ Map.keys (iaDumps anns)
+               ++ Map.keys (iaCalls anns) ++ Map.keys (iaChecks anns) )
     mapM_
         (\k ->
             putMsgS $ "fusion-plugin: " ++ k
                 ++ ": annotated but no such binding in " ++ modName
-                ++ " (inlined away -- try NOINLINE or NoFuseTypes on it).")
+                ++ " (inlined away -- try NOINLINE or IgnoreFuse on it).")
         unmatched
     when (not (null unmatched)) $ do
         -- Dump whatever Core we do have before failing: the annotated binding
@@ -1013,20 +2240,38 @@ fusionReport mesg reportMode runInspect opts guts = do
             if runInspect
             then getAnnotationsByStableName name deserializeWithData guts
             else return Map.empty
-    pmAnns    <- getAnns "InspectPatternMatches"
-    constrAnns <- getAnns "InspectConstructions"
+    pmAnns0    <- getAnns "InspectPatternMatches"
+    constrAnns0 <- getAnns "InspectConstructions"
     sizeAnns  <- getAnns "MaxCoreSize"
     dumpAnns  <- getAnns "DumpCore"
-    classAnns <- getAnns "InspectTypeClasses"
+    classAnns0 <- getAnns "InspectTypeClasses"
+    callAnns  <- getAnns "PermitCalls"
+    checkAnns <- getAnns "CheckFusion"
+    -- A binding with any inspection annotation, or with 'CheckFusion', is
+    -- inspected for the pattern matches, the constructions and the type
+    -- classes. A kind without an annotation on the binding gets an empty
+    -- Permit list, so that all of its occurrences are reported.
+    let inspected =
+            Map.unions
+                [ () <$ pmAnns0, () <$ constrAnns0, () <$ classAnns0
+                , () <$ callAnns, () <$ (checkAnns :: CHECK_FUSION_FM) ]
+        withDefault :: a -> Map.Map String a -> Map.Map String a
+        withDefault d m = Map.union m (d <$ inspected)
+        pmAnns = withDefault (PermitPatternMatches []) pmAnns0
+        constrAnns = withDefault (PermitConstructions []) constrAnns0
+        classAnns = withDefault (PermitTypeClasses []) classAnns0
     let inspectAnns = InspectAnns
             { iaPatternMatches = pmAnns
             , iaConstructions  = constrAnns
             , iaClasses        = classAnns
             , iaSizes          = sizeAnns
             , iaDumps          = dumpAnns
+            , iaCalls          = callAnns
+            , iaChecks         = checkAnns
             }
     let anyInspect =
-            runInspect && (not (Map.null pmAnns) || not (Map.null constrAnns))
+            runInspect
+                && (not (Map.null pmAnns) || not (Map.null constrAnns))
         anyInspectClasses = runInspect && not (Map.null classAnns)
         anyMaxCoreSize = runInspect && not (Map.null sizeAnns)
         anyDumpCore = runInspect && not (Map.null dumpAnns)
@@ -1086,16 +2331,22 @@ fusionReport mesg reportMode runInspect opts guts = do
             classAnns = iaClasses iAnns
             sizeAnns  = iaSizes iAnns
             dumpAnns  = iaDumps iAnns
+            callAnns  = iaCalls iAnns
+        closureBinds <-
+            closureBindings allBinds b
+                <$> permittedCallNames allBinds callAnns b
         (n1, advised) <- if runInspect
               then reportInspected
                        dflags reportMode (optionsInspectFused opts)
                        (optionsInspectUnboxed opts)
                        (optionsInspectBoundaries opts)
-                       anns pmAnns constrAnns allBinds bind
+                       (mg_tcs guts) anns pmAnns constrAnns callAnns
+                       allBinds closureBinds bind
               else return (0, False)
         n2 <- if runInspect
               then reportInspectedClasses
-                       dflags reportMode classAnns allBinds bind
+                       dflags reportMode (mg_tcs guts) classAnns closureBinds
+                       bind
               else return 0
         n3 <- if runInspect
               then reportCoreSize reportMode sizeAnns allBinds bind
@@ -1129,22 +2380,21 @@ fusionReport mesg reportMode runInspect opts guts = do
                                       inspectBoundaries || not (isBoundary ctx))
                         $ keepBoxedOnly
                         $ containsAnns dflags (isJust . lookupUFM anns)
-                              (boundaryEligibleBinder allBinds b b rhs) bind
+                              (boundaryEligibleBinder allBinds b b rhs)
+                              (const False)
+                              (coldStart False False False emptyVarSet)
+                              bind
 
-            let getAlts x =
+            let isCaseAlt x =
                     case x of
-                        (bs, CaseAlt _ alt) -> Just (bs, alt)
-                        _ -> Nothing
-            let patternMatches = mapMaybe getAlts results
+                        CaseAlt _ _ _ _ -> True
+                        _ -> False
+            let patternMatches = filter (isCaseAlt . snd) results
             let uniqBinders = DL.nub (map (getNonRecBinder . head . fst)
                                           patternMatches)
 
             -- let constrs = constructingBinders anns bind
-            let getConstrs x =
-                    case x of
-                        (bs, Constr _ con) -> Just (bs, con)
-                        _ -> Nothing
-            let constrs = mapMaybe getConstrs results
+            let constrs = filter (isConstruction . snd) results
             let uniqConstr = DL.nub (map (getNonRecBinder. head . fst) constrs)
 
             -- TBD: For ReportWarn level prepare a single consolidated list of
@@ -1165,9 +2415,9 @@ fusionReport mesg reportMode runInspect opts guts = do
                             $ map (listPath dflags) allBnds
                 _ -> do
                     showInfo b dflags reportMode "SCRUTINIZE"
-                        uniqBinders patternMatches showDetailsCaseMatch
+                        uniqBinders patternMatches showHitDetails
                     showInfo b dflags reportMode "CONSTRUCT"
-                        uniqConstr constrs showDetailsConstr
+                        uniqConstr constrs showHitDetails
         return (n1 + n2 + n3)
 
     transformBind dflags anns iAnns

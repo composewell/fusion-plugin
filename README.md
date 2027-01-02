@@ -64,60 +64,41 @@ stream pipelines using the `Fuse` annotation. All the functions where these
 data types appear are liable to be force inlined by the plugin to make the
 types fuse.
 
-### Enabling Fusion within a Function
+### Changing Fusion within a Function
 
 `Fuse` marks a type as fusible everywhere it is used. Sometimes a type should
-drive fusion only inside one particular function and must not force inlining
-wherever else it happens to be used. For that, annotate the *binding* (not the
-type) with `FuseTypes` from `Fusion.Plugin.Types`. The listed types then behave
-exactly as if they carried a `Fuse` annotation, but only while inlining inside
-that one binding:
+drive fusion only inside one particular function, or a type that is annotated
+with `Fuse` must not force inlining inside one particular function. For that,
+annotate the *binding* (not the type) with a `ModifyFuse` annotation from
+`Fusion.Plugin.Types`. It applies only while inlining inside that binding, and
+it has three alternatives:
+
+* `AddFuse [''T]`: `T` behaves as if it were annotated with `Fuse`.
+* `IgnoreFuse [''T]`: `T` behaves as if it were not annotated with `Fuse`.
+* `FuseOnly [''T]`: `T` is the only type that drives fusion. `FuseOnly []`
+  disables the forced inlining altogether.
 
 ```haskell
 {-# LANGUAGE TemplateHaskellQuotes #-}
 
-import Fusion.Plugin.Types (FuseTypes(..))
+import Fusion.Plugin.Types (ModifyFuse(..))
 
-{-# ANN function (FuseTypes [''Step, ''Maybe]) #-}
-function :: ...
+{-# ANN function1 (AddFuse [''Local]) #-}
+{-# ANN function2 (IgnoreFuse [''Step]) #-}
+{-# ANN function3 (FuseOnly [''Local]) #-}
+{-# ANN function4 (FuseOnly []) #-}
 ```
+
+`AddFuse` and `IgnoreFuse` start from the `Fuse` types of the module, like a
+`Forbid...` list of the inspection annotations. However, `FuseOnly` starts
+from no types, like a `Permit...` list. A binding can have only one
+`ModifyFuse` annotation. A type listed more than once, or an empty `AddFuse`
+or `IgnoreFuse` list, is a compile error.
 
 Type references are TH `Name`s (`''Step`), so a typo or a stale reference to a
 renamed type is a compile error rather than a silently-ignored annotation.
 Using `''Foo` requires `{-# LANGUAGE TemplateHaskellQuotes #-}` (or the heavier
 `TemplateHaskell`) in the annotated module.
-
-### Disabling Fusion within a Function
-
-`NoFuseTypes` is the inverse of `Fuse`/`FuseTypes`. Sometimes a type should
-drive fusion in general (via a module-wide `Fuse` annotation) but must *not*
-force inlining inside one particular function. Annotate that *binding* with
-`NoFuseTypes` from `Fusion.Plugin.Types`: the listed types then behave as if
-they carried no `Fuse` annotation, disabling the forced inlining they would
-otherwise drive, but only while inlining inside that one binding. Fusion of
-those types everywhere else in the module is unaffected:
-
-```haskell
-{-# LANGUAGE TemplateHaskellQuotes #-}
-
-import Fusion.Plugin.Types (NoFuseTypes(..))
-
-{-# ANN function (NoFuseTypes [''Step, ''Maybe]) #-}
-function :: ...
-```
-
-`NoFuse` is the blanket form of `NoFuseTypes`: instead of listing types,
-annotate the *binding* with `NoFuse` from `Fusion.Plugin.Types` to disable
-forced inlining for that binding altogether, regardless of which types are
-involved. This overrides any module-wide `Fuse` annotation and any
-`FuseTypes`/`NoFuseTypes` on the same binding:
-
-```haskell
-import Fusion.Plugin.Types (NoFuse(..))
-
-{-# ANN function NoFuse #-}
-function :: ...
-```
 
 ## Annotations to Verify Fusion
 
@@ -130,21 +111,32 @@ a violation is found the plugin will complain providing details of the
 violation. When the `werror` plugin option is used it will fail the
 compilation on violation.
 
-The two annotation types are independent, so a single binding may carry
-one of each to inspect both the constructing and the scrutinizing
-position at once. All the examples below use the construction variant;
+A binding with any inspection annotation is checked for three kinds of
+occurrences: the pattern matches, the constructions and the type class
+dictionaries (see below). A kind without an annotation on the binding has
+an empty `Permit...` list, so that all of its occurrences are reported. To
+check a binding that does not permit anything, annotate it with
+`CheckFusion`:
+```haskell
+{-# ANN function CheckFusion #-}
+```
+To leave a kind unchecked, give it an empty `Forbid...` list, for example
+`ForbidTypeClasses []`. Most examples below use the construction variant;
 each has an analogous `...PatternMatches` counterpart.
 
 ```haskell
 {-# LANGUAGE TemplateHaskellQuotes #-}
 
-import Fusion.Plugin.Types (InspectConstructions(..), InspectPatternMatches(..))
+import Fusion.Plugin.Types
+    (CheckFusion(..), InspectConstructions(..), InspectPatternMatches(..))
 ```
 
-The whole system reduces to four simple rules:
+The whole system reduces to six simple rules:
 
+* A binding with any inspection annotation is checked for all three kinds,
+  and a kind without an annotation has an empty `Permit...` list.
 * A type explicitly listed in a `Forbid...` annotation is **always reported**
-  (forbidden).
+  (forbidden), except at the calls that a `PermitCalls` annotation permits.
 * A type explicitly listed in a `Permit...` annotation is **always allowed**
   (permitted), never reported.
 * The `inspect-fused` plugin option **adds all `Fuse` annotated types to the
@@ -152,15 +144,20 @@ The whole system reduces to four simple rules:
 * By default unboxed types are implicitly in the permitted list. The
   `inspect-unboxed` plugin option means **unboxed types are no longer
   implicitly permitted**.
+* A `Permit...` annotation **does not report the occurrences that cost
+  nothing at run time**, except the occurrences of `Fuse` annotated types.
+  See below.
 
 ### Forbidding Only Selected Types
 
 Disallow only the specified types and allow the rest, irrespective of the
-`Fuse` annotation. To check both constructions and pattern matches, attach one
-annotation of each type to the binding.
+`Fuse` annotation. A `Forbid...` list applies to one kind, and the other
+kinds of the binding are still checked with empty `Permit...` lists. To
+forbid only some types in all kinds, give each kind a `Forbid...` list:
 ```haskell
 {-# ANN function (ForbidConstructions [''Step]) #-}
 {-# ANN function (ForbidPatternMatches [''Step]) #-}
+{-# ANN function (ForbidTypeClasses []) #-}
 function2 :: ...
 ```
 
@@ -172,30 +169,27 @@ annotation are then forbidden on top of them. With this option
 ghc-options: -fplugin-opt=Fusion.Plugin:inspect-fused
 ```
 
-Report the listed types only where they are constructed:
+Report the listed types only where they are constructed, and nothing else:
 ```haskell
 {-# ANN function (ForbidConstructions [''Step]) #-}
-```
-
-Report the listed types only where they are pattern-matched:
-```haskell
-{-# ANN function (ForbidPatternMatches [''Step]) #-}
+{-# ANN function (ForbidPatternMatches []) #-}
+{-# ANN function (ForbidTypeClasses []) #-}
 ```
 
 ### Permitting Only Selected Types
 
-Allow only the specified types and disallow all others. To check both
-constructions and pattern matches, attach one annotation of each type to the
-binding.
+Allow only the specified types and disallow all others. A kind without
+an annotation is checked in the same way with an empty list.
 ```haskell
 {-# ANN function (PermitConstructions [''Int, ''IO]) #-}
 {-# ANN function (PermitPatternMatches [''Int, ''IO]) #-}
 function3 :: ...
 ```
 
-To report every constructed type used within a function:
+To report every type that is constructed or pattern matched within a
+function, and every type class:
 ```haskell
-{-# ANN function (PermitConstructions []) #-}
+{-# ANN function CheckFusion #-}
 function4 :: ...
 ```
 
@@ -213,6 +207,81 @@ If any of the types in the permitted list is not actually found in the
 binding, a warning is emitted so that stale entries can be removed from
 the list.
 
+### Permitting the Call Boundaries of a Function
+
+A call to a function that is not inlined boxes its arguments, and the
+caller matches on its boxed result. These types remain even when
+everything else fuses. To allow them, list the function, a value name with
+a single quote, in a `PermitCalls` annotation:
+```haskell
+{-# ANN function (PermitConstructions [''FlattenState]) #-}
+{-# ANN function (PermitCalls ['hGetBuf]) #-}
+```
+
+A function in the list allows the constructions passed to the function,
+directly or as fields of a constructor, and the matches on its result,
+including the fields of the result. The annotation applies to the pattern
+matches and the constructions, whatever lists the binding has, but not to
+the type class dictionaries passed to the function. The body of a listed
+function of the current module is not inspected as a part of the binding,
+because the function is not inlined. A worker or a specialization of the
+function, such as `$whGetBuf`, counts as the function. GHC defines many IO
+functions as a cast of a generated function, for example `hGetBufSome` as a
+cast of `hGetBufSome1`, and the callers call the generated function. Naming
+`'hGetBufSome` also allows the calls to `hGetBufSome1`, and the report
+shows the generated name. In the same way, a function of another module
+whose definition only calls another function and returns its result stands
+for that function too. For example, `hPutBuf` is a cast of `hPutBuf1`,
+which only calls `hPutBuf2`, so naming `'hPutBuf` also allows the calls to
+`hPutBuf2`. The other code of the binding is inspected as before. So
+`''FlattenState` is a type that does not fuse, and `'hGetBuf` is a call
+that is not inlined.
+
+A `Fuse` annotated type at a permitted call is still reported, because a
+match on the `Step` that a step function returns is the usual way that
+fusion fails. Also, the caller determines the types at the calls to a
+polymorphic function such as `lazy`. If fusion fails before such a call, a
+`Step` can be passed to it, and an entry that was added for another type
+would hide this. To allow a `Fuse` type, list it in a `Permit...` list.
+
+The report lists the occurrences at the calls to each function that
+`PermitCalls` can name separately, so that you can see which call causes
+them:
+```
+fusion-plugin: f: found forbidden constructions [M.T]; at the calls to N.g: [GHC.Types.Int]
+```
+If there is no occurrence at a call to a permitted function, in pattern
+matches or in constructions, the function is reported as a redundant entry.
+With a `Forbid...` list, only the occurrences of its types count.
+
+### Names and Annotations that are Errors
+
+A name that the inspection would never match is a compile error, because
+otherwise a list would not forbid or permit what it appears to. The
+following names are errors:
+
+* a data constructor, such as `'I#`, in any list. List the type, such as
+  `''Int`, instead;
+* a function in a `Forbid...` or `Permit...` list. List it in a
+  `PermitCalls` annotation instead;
+* a data constructor or a type in a `PermitCalls` annotation;
+* a type synonym or a type family, such as `''String`. The report names
+  the type that it stands for, for example a `case` on a `String` value is
+  reported as a match on `[]`. List that type, such as `''[]`;
+* a newtype in a `...Constructions` list, because constructing a newtype
+  is a cast in Core. A `...PatternMatches` list can name a newtype such as
+  `''IO`, because a `case` that only evaluates an IO action matches it;
+* an unboxed type, such as `''Int#`, without the `inspect-unboxed` option
+  (see below);
+* a type that is not a class in a type class list.
+
+A data family, on the other hand, matches the constructors of all of its
+instances.
+
+An inspection annotation on the module or on a type is also an error,
+because the plugin inspects only top-level bindings. So is a `PermitCalls`
+annotation without any function.
+
 ### Including Unboxed Types in the Inspection
 
 By default unboxed types (e.g. `Int#`, unboxed tuples and sums) are
@@ -226,12 +295,94 @@ list to allow them, forbidden list is not affected by this option.
 ghc-options: -fplugin-opt=Fusion.Plugin:inspect-unboxed
 ```
 
+### Occurrences that Cost Nothing at Run Time
+
+A `Permit...` annotation does not report the following occurrences, so they
+need no entries in the permitted list:
+
+* Everything in cold code. Cold code runs at most once before the
+  computation ends, for example a call to `error` or `throwIO`, together
+  with the call stack and the message that it builds. However, a throw
+  inside a lambda, inside an argument of a call, or inside a let binding
+  that is not a join point is not cold, because a `catch` may return from
+  it. The plugin cannot see whether the function that receives such code
+  catches the exception. However, an action passed to a join point that
+  only calls it, such as the loop of a fold over a handle, is part of the
+  binding, so its throw is cold. A loop without an exit is not cold either.
+* A construction of a constructor without fields, such as `True`, `()` or
+  `Nothing`. It does not allocate. A pattern match on such a type is still
+  reported.
+* A construction in a static closure. This is a top-level binding whose
+  right-hand side is a constructor applied to variables, literals or other
+  such applications, such as `lvl = Right ()`, which GHC floats out of a
+  function. GHC allocates it once for the program, so a reference to it
+  does not allocate. A top-level thunk is not a static closure, so its
+  constructions are still reported.
+
+  As a side effect, a call stack is not reported even on a hot path,
+  because GHC builds its `SrcLoc` and `CallStack` values as static
+  closures. However, the cost of a call stack is the call of a
+  `HasCallStack` function that is not inlined, and it is still visible.
+  `PermitTypeClasses` reports the `IP` class, and with GHC 9.14 the
+  construction of the `IP` dictionary at the call is also reported.
+* `UnsafeEquality`, which `unsafeCoerce` matches on. GHC removes these
+  matches when it generates code.
+
+A `Fuse` annotated type is reported even in these cases, and a
+`Forbid...` annotation reports its types everywhere.
+
+Because of these rules, an entry can be redundant although its type occurs
+in the Core. With `verbose=2` and above, the plugin says why each redundant
+entry is redundant. Either the type does not occur in the Core, or it occurs
+only where the plugin does not report it. These are the occurrences that cost
+nothing at run time, and the matches on the arguments and the constructions
+of the result of the binding itself, which are reported only with
+`inspect-boundaries`. In the second case, the plugin lists these occurrences
+with the reason that each is not reported:
+```
+fusion-plugin: f: GHC.Internal.Maybe.Maybe occurs only where it is not reported:
+    nullary construction: lvl_s3gX: Nothing :: GHC.Internal.Maybe.Maybe
+    in cold code: $wlvl_s3iC: Just :: GHC.Internal.Maybe.Maybe
+    at the boundary of the binding: $wf_s3lj: Just :: GHC.Internal.Maybe.Maybe
+```
+For a redundant type class, the plugin says whether it occurs in cold code.
+
+### Finding the code that needs an entry
+
+With `verbose=2` and above, the plugin also lists the occurrences that each
+entry of a Permit list permits. For an entry of `PermitCalls`, these are
+the occurrences at the calls to the function:
+```
+fusion-plugin: f: the PermitConstructions entry GHC.Internal.Maybe.Maybe permits:
+    $wf_s3df: Just :: GHC.Internal.Maybe.Maybe
+```
+The path of binder names shows where the occurrence is in the Core of the
+binding. However, it does not show which inlined function produced the
+occurrence. To see
+that, compile the module with `-g1`, and also the libraries whose code is
+inlined into it, for example with `ghc-options: -g1` for these packages in
+`cabal.project`. GHC then keeps source notes in the Core, also in the code
+that it inlines from another module, and the plugin prints their spans after
+each occurrence, innermost first:
+```
+    $wf_s3df: Just :: GHC.Internal.Maybe.Maybe at src/Lib.hs:11:1-30, src/F.hs:14:1-24
+```
+For a type class, the plugin prints the spans of the places where its
+dictionary occurs. The source notes need GHC 9.10 or later.
+
+GHC moves and merges the source notes, so the innermost span is not always
+the code that produced the occurrence, and a span can cover a whole
+definition.
+Use `-g1` only to find the code. The annotations follow the Core of the
+build without it.
+
 ### Inspecting type class dictionaries
 
 To check the presence or absence of type classes in the Core of a binding,
-annotate it with `InspectTypeClasses`. A type class appears in Core as a
-dictionary argument; a class that survives to Core usually means a dictionary
-that failed to specialize away.
+annotate it with `InspectTypeClasses`. A binding with another inspection
+annotation is checked with an empty `PermitTypeClasses` list. A type class
+appears in Core as a dictionary argument; a class that survives to Core
+usually means a dictionary that failed to specialize away.
 
 ```haskell
 {-# LANGUAGE TemplateHaskellQuotes #-}
@@ -251,7 +402,10 @@ function1 :: ...
 function2 :: ...
 ```
 If any of the permitted type classes is not actually found in the binding, a
-warning is emitted so that stale entries can be removed from the list.
+warning is emitted so that stale entries can be removed from the list. With
+`PermitTypeClasses`, the classes in cold code are not reported, see
+[Occurrences that Cost Nothing at Run
+Time](#occurrences-that-cost-nothing-at-run-time).
 
 ### Inspecting Core Size of a Function
 
@@ -299,6 +453,28 @@ your code with the fusion-plugin added to GHC during compilation. To do
 that add this package to the `build-depends` in the cabal file of the
 package to be compiled and use the following ghc options:
 `ghc-options: -O2 -fplugin=Fusion.Plugin`
+
+## What the Plugin Reports
+
+The plugin prints these messages. Only the first two can fail the build:
+
+* A violation of an inspection annotation, see [Annotations to Verify
+  Fusion](#annotations-to-verify-fusion). The build fails only with the
+  `werror` option, after all the violations of the module are reported.
+* An inspection annotation on a binding that is not in the final Core, for
+  example because GHC inlined it everywhere. This always fails the build. A
+  `NOINLINE` pragma keeps the binding.
+* A redundant entry of a `Permit...` list. This does not fail the build,
+  even with `werror`.
+* A note that a binding whose constructions are checked uses a variable
+  of a `Fuse` type. The binding does not construct the value, so
+  this is not a violation.
+* A `NOINLINE` pragma that prevents the plugin from inlining a binding that
+  constructs or matches a `Fuse` type. The plugin also dumps the Core of the
+  binding.
+* With `verbose=1`, the bindings that still construct or match a `Fuse` type.
+  The matches on the arguments of a function and the constructions of its
+  result are listed only with the `inspect-boundaries` option.
 
 ## Plugin options
 
