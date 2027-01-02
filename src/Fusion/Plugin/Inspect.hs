@@ -1656,13 +1656,11 @@ reportInspected
                 ++ "]"
 
     -- Returns the number of violations, 0 or 1, and the functions of
-    -- 'calls' that have a hit at their calls. The functions apply only to a
-    -- Permit list. A Forbid list reports only its own types, and it reports
-    -- them at the calls too, so the functions do not change its result.
+    -- 'calls' that have a hit at their calls. The functions apply to a
+    -- Forbid list too, so that a forbidden type is allowed at their calls.
     go calls ni = do
         functions <-
-            mapM (\n -> (,) n <$> permittedNames allBinds thisModule n)
-                (if isJust (niPermit ni) then calls else [])
+            mapM (\n -> (,) n <$> permittedNames allBinds thisModule n) calls
         let isInteresting = niInteresting ni
             exclusion = niExclusion ni
             explicit = niExplicit ni
@@ -1708,10 +1706,13 @@ reportInspected
                         (binderClosure closureBinds b)
         let allHits = hitsWith True True True
             -- The hits at the call boundaries of the permitted functions are
-            -- allowed, except the Fuse types.
+            -- allowed, except the Fuse types. The types at the boundary of a
+            -- polymorphic function, such as 'lazy', depend on the caller. If
+            -- fusion fails before the call, a Step can be passed to 'lazy',
+            -- and it must not be hidden by an entry that was added for
+            -- another type (see design/inspection-annotations.md).
             permittedCall (_, ctx) =
-                permit
-                    && not (isFuseHit ctx)
+                not (isFuseHit ctx)
                     && maybe False
                         (\g -> any (isCallTo g) (concatMap snd functions))
                         (contextCallee ctx)
@@ -1724,13 +1725,14 @@ reportInspected
                     && maybe False (\g -> any (isCallTo g) names)
                         (contextCallee ctx)
         warnStalePermitted ni allHits (hitsWith False False False)
+        when (isVerbose reportMode) $
+            mapM_
+                (\(n, names) ->
+                    explainPermitted "PermitCalls" n
+                        (filter (callsTo names) boxedHits))
+                functions
         case niPermit ni of
-            Just (label, _) | isVerbose reportMode -> do
-                mapM_
-                    (\(n, names) ->
-                        explainPermitted "PermitCalls" n
-                            (filter (callsTo names) boxedHits))
-                    functions
+            Just (label, _) | isVerbose reportMode ->
                 mapM_
                     (\n ->
                         explainPermitted label n
