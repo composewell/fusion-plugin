@@ -136,7 +136,7 @@ The whole system reduces to six simple rules:
 * A binding with any inspection annotation is checked for all three kinds,
   and a kind without an annotation has an empty `Permit...` list.
 * A type explicitly listed in a `Forbid...` annotation is **always reported**
-  (forbidden).
+  (forbidden), except at the calls that a `PermitCalls` annotation permits.
 * A type explicitly listed in a `Permit...` annotation is **always allowed**
   (permitted), never reported.
 * The `inspect-fused` plugin option **adds all `Fuse` annotated types to the
@@ -220,28 +220,29 @@ a single quote, in a `PermitCalls` annotation:
 
 A function in the list allows the constructions passed to the function,
 directly or as fields of a constructor, and the matches on its result,
-including the fields of the result. The annotation applies to the
-`PermitPatternMatches` and `PermitConstructions` annotations of the
-binding, including the empty lists of a kind without an annotation. The
-body of a listed function of the current module is not inspected as a part
-of the binding, because the function is not inlined. A `Forbid...` list
-reports only its types, and it reports them at the calls too, so
-`PermitCalls` does not change what it reports. A worker or a specialization
-of the function, such as `$whGetBuf`, counts as the function. GHC defines
-many IO functions as a cast of a generated function, for example
-`hGetBufSome` as a cast of `hGetBufSome1`, and the callers call the
-generated function. Naming `'hGetBufSome` also allows the calls to
-`hGetBufSome1`, and the report shows the generated name. In the same way, a
-function of another module whose definition only calls another function and
-returns its result stands for that function too. For example, `hPutBuf` is
-a cast of `hPutBuf1`, which only calls `hPutBuf2`, so naming `'hPutBuf`
-also allows the calls to `hPutBuf2`. The other code of the binding is
-inspected as before. So `''FlattenState` is a type that does not fuse, and
-`'hGetBuf` is a call that is not inlined.
+including the fields of the result. The annotation applies to the pattern
+matches and the constructions, whatever lists the binding has, but not to
+the type class dictionaries passed to the function. The body of a listed
+function of the current module is not inspected as a part of the binding,
+because the function is not inlined. A worker or a specialization of the
+function, such as `$whGetBuf`, counts as the function. GHC defines many IO
+functions as a cast of a generated function, for example `hGetBufSome` as a
+cast of `hGetBufSome1`, and the callers call the generated function. Naming
+`'hGetBufSome` also allows the calls to `hGetBufSome1`, and the report
+shows the generated name. In the same way, a function of another module
+whose definition only calls another function and returns its result stands
+for that function too. For example, `hPutBuf` is a cast of `hPutBuf1`,
+which only calls `hPutBuf2`, so naming `'hPutBuf` also allows the calls to
+`hPutBuf2`. The other code of the binding is inspected as before. So
+`''FlattenState` is a type that does not fuse, and `'hGetBuf` is a call
+that is not inlined.
 
 A `Fuse` annotated type at a permitted call is still reported, because a
 match on the `Step` that a step function returns is the usual way that
-fusion fails.
+fusion fails. Also, the caller determines the types at the calls to a
+polymorphic function such as `lazy`. If fusion fails before such a call, a
+`Step` can be passed to it, and an entry that was added for another type
+would hide this. To allow a `Fuse` type, list it in a `Permit...` list.
 
 The report lists the occurrences at the calls to each function that
 `PermitCalls` can name separately, so that you can see which call causes
@@ -251,8 +252,7 @@ fusion-plugin: f: found forbidden constructions [M.T]; at the calls to N.g: [GHC
 ```
 If there is no occurrence at a call to a permitted function, in pattern
 matches or in constructions, the function is reported as a redundant entry.
-So on a binding with `Forbid...` lists for both the pattern matches and the
-constructions, all the functions are redundant.
+With a `Forbid...` list, only the occurrences of its types count.
 
 ### Names and Annotations that are Errors
 
