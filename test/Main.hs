@@ -216,10 +216,6 @@ tests root =
       , expectFailure "PermitCalls does not list any function"
             <$> run "BadCallsEmpty" []
       )
-    , ( "A PermitCalls annotation without a Permit list is an error"
-      , expectFailure "PermitCalls applies only to"
-            <$> run "BadCallsForbid" []
-      )
     , ( "A type that is not a class in a type class list is an error"
       , expectFailure "PermitTypeClasses lists type(s) that are not classes"
             <$> run "BadClass" []
@@ -418,6 +414,12 @@ tests root =
             ++ " to " ++ hGetBufSome1 ++ ": [" ++ intType ++ "]"
         , "staleFunction: redundant PermitCalls entries (safe to remove):"
             ++ " [Callees.useAny]"
+        , "forbidCall: found forbidden constructions at the calls to"
+            ++ " Callees.useMaybe: [" ++ maybeType ++ "]"
+        , "forbidCall: redundant PermitCalls entries (safe to remove):"
+            ++ " [Callees.useMaybe]"
+        , "callsOnly: redundant PermitCalls entries (safe to remove):"
+            ++ " [Callees.useMaybe]"
         ]
 
     wrapper =

@@ -107,3 +107,14 @@ fusibleCall n = useAny (Stop :: Step Int Int) * n
 {-# ANN staleFunction (PermitCalls ['useAny]) #-}
 staleFunction :: Int -> Int
 staleFunction n = n * 3 + 1
+
+-- A Forbid list reports its types at the permitted calls too.
+{-# ANN forbidCall (ForbidConstructions [''Maybe]) #-}
+{-# ANN forbidCall (PermitCalls ['useMaybe]) #-}
+forbidCall :: Int -> Int
+forbidCall n = useMaybe (Just (n + 2))
+
+-- A PermitCalls annotation without a Permit list does not permit anything.
+{-# ANN callsOnly (PermitCalls ['useMaybe]) #-}
+callsOnly :: Int -> Int
+callsOnly n = useMaybe (Just (n + 3))

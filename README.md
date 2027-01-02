@@ -212,8 +212,9 @@ A function in the list allows the constructions passed to the function,
 directly or as fields of a constructor, and the matches on its result,
 including the fields of the result. The annotation applies to the
 `PermitPatternMatches` and `PermitConstructions` annotations of the
-binding, and the binding must have at least one of them. A worker or a
-specialization of the function, such as `$whGetBuf`, counts as the
+binding. A `Forbid...` list reports only its types, and it reports them at
+the calls too, so `PermitCalls` does not change what it reports. A worker
+or a specialization of the function, such as `$whGetBuf`, counts as the
 function. GHC defines many IO functions as a cast of a generated function,
 for example `hGetBufSome` as a cast of `hGetBufSome1`, and the callers call
 the generated function. Naming `'hGetBufSome` also allows the calls to
@@ -237,6 +238,7 @@ fusion-plugin: f: found forbidden constructions [M.T]; at the calls to N.g: [GHC
 ```
 If there is no occurrence at a call to a permitted function, in pattern
 matches or in constructions, the function is reported as a redundant entry.
+So on a binding without a Permit list, all the functions are redundant.
 
 ### Names and Annotations that are Errors
 
@@ -264,8 +266,7 @@ instances.
 
 An inspection annotation on the module or on a type is also an error,
 because the plugin inspects only top-level bindings. So is a `PermitCalls`
-annotation without any function, or on a binding without a
-`PermitPatternMatches` or `PermitConstructions` annotation.
+annotation without any function.
 
 ### Including Unboxed Types in the Inspection
 

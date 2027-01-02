@@ -1601,14 +1601,9 @@ reportInspected
 
     bndrName = binderDisplayName b
 
-    isPermitPatternMatches (PermitPatternMatches _) = True
-    isPermitPatternMatches _ = False
-
-    isPermitConstructions (PermitConstructions _) = True
-    isPermitConstructions _ = False
-
     -- The functions of the 'PermitCalls' annotation of the binding. Throw an
-    -- exception if the annotation would not permit anything.
+    -- exception if the annotation does not list any function, or if it lists
+    -- a name that is not a function.
     permitCalls Nothing = return []
     permitCalls (Just (PermitCalls thNames)) = do
         names <- resolveTHNames thNames
@@ -1622,13 +1617,6 @@ reportInspected
             (filter isDataConName names)
         rejectNames bndrName "PermitCalls" "type(s)" hint
             (filter (\n -> not (isVarName n || isDataConName n)) names)
-        unless
-            (   any isPermitPatternMatches (lookupBinderAnn b pmAnns)
-             || any isPermitConstructions (lookupBinderAnn b constrAnns)) $
-            failWith $
-                "PermitCalls applies only to the PermitPatternMatches and "
-                    ++ "PermitConstructions annotations, and the binding "
-                    ++ "does not have any of them."
         return names
 
     -- Warn about the functions of the 'PermitCalls' annotation without any
@@ -1642,7 +1630,8 @@ reportInspected
 
     -- Returns the number of violations, 0 or 1, and the functions of
     -- 'calls' that have a hit at their calls. The functions apply only to a
-    -- Permit list.
+    -- Permit list. A Forbid list reports only its own types, and it reports
+    -- them at the calls too, so the functions do not change its result.
     go calls ni = do
         functions <-
             mapM (\n -> (,) n <$> permittedNames allBinds thisModule n)
