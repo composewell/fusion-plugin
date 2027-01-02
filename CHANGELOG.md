@@ -11,6 +11,13 @@
     types within a binding.
   * `InspectTypeClasses`: Forbid or permit existence of given type
     classe dictionaries within a binding.
+  * `PermitCalls`: permit the pattern matches and the constructions at the
+    calls to functions that are not inlined.
+  * `CheckFusion`: check a binding without permitting anything.
+
+  A binding with any of these annotations is checked for the pattern
+  matches, the constructions and the type classes. A kind without an
+  annotation reports all its occurrences.
 * Add the following core inspection annotations:
   * `MaxCoreSize`: report the size of the optimized Core of a binding.
   * `DumpCore`: write the core of a specific binding to a file.

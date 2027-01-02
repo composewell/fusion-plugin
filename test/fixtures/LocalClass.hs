@@ -12,5 +12,7 @@ instance Size Int where
     size = id
 
 {-# ANN localClass (ForbidTypeClasses [''Size]) #-}
+{-# ANN localClass (ForbidPatternMatches []) #-}
+{-# ANN localClass (ForbidConstructions []) #-}
 localClass :: Int -> Int
 localClass n = size n + 1

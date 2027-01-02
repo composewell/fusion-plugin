@@ -37,12 +37,14 @@ loop call act n = go act n 0
 -- getNext is cold.
 {-# ANN calledPap (PermitConstructions [''Int]) #-}
 {-# ANN calledPap (PermitTypeClasses []) #-}
+{-# ANN calledPap (ForbidPatternMatches []) #-}
 calledPap :: Int -> IO Int
 calledPap n = loop id (getNext n) n
 
 -- The loop calls the lambda, so the throw in getNext is cold.
 {-# ANN calledLambda (PermitConstructions [''Int]) #-}
 {-# ANN calledLambda (PermitTypeClasses []) #-}
+{-# ANN calledLambda (ForbidPatternMatches []) #-}
 calledLambda :: Int -> IO Int
 calledLambda n = loop id (\x -> getNext n (x * 2)) n
 
@@ -50,5 +52,6 @@ calledLambda n = loop id (\x -> getNext n (x * 2)) n
 -- so the throw is not cold.
 {-# ANN escaped (PermitConstructions [''Int]) #-}
 {-# ANN escaped (PermitTypeClasses []) #-}
+{-# ANN escaped (ForbidPatternMatches []) #-}
 escaped :: Int -> IO Int
 escaped n = loop runAction (getNext n) n

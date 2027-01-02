@@ -16,10 +16,13 @@ import Fusion.Plugin.Types
 {-# ANN writeHandle (PermitPatternMatches []) #-}
 {-# ANN writeHandle (PermitConstructions []) #-}
 {-# ANN writeHandle (PermitCalls ['hPutBuf]) #-}
+{-# ANN writeHandle (ForbidTypeClasses []) #-}
 writeHandle :: Handle -> Ptr Word8 -> Int -> IO ()
 writeHandle h buf n = hPutBuf h buf (n + 1)
 
 -- The same hits without the PermitCalls annotation.
 {-# ANN writeHandleForbidden (PermitConstructions []) #-}
+{-# ANN writeHandleForbidden (ForbidPatternMatches []) #-}
+{-# ANN writeHandleForbidden (ForbidTypeClasses []) #-}
 writeHandleForbidden :: Handle -> Ptr Word8 -> Int -> IO ()
 writeHandleForbidden h buf n = hPutBuf h buf (n + 2)

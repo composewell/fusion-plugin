@@ -45,37 +45,51 @@ applyTo f = f
 
 -- A construction of Nothing is not reported.
 {-# ANN nullary (PermitConstructions []) #-}
+{-# ANN nullary (ForbidPatternMatches []) #-}
+{-# ANN nullary (ForbidTypeClasses []) #-}
 nullary :: Int -> Int
 nullary n = useMaybe Nothing + n
 
 -- The permitted Maybe covers only a construction without fields.
 {-# ANN staleMaybe (PermitConstructions [''Maybe]) #-}
+{-# ANN staleMaybe (ForbidPatternMatches []) #-}
+{-# ANN staleMaybe (ForbidTypeClasses []) #-}
 staleMaybe :: Int -> Int
 staleMaybe n = useMaybe Nothing * n
 
 -- A Forbid list reports it.
 {-# ANN forbidMaybe (ForbidConstructions [''Maybe]) #-}
+{-# ANN forbidMaybe (ForbidPatternMatches []) #-}
+{-# ANN forbidMaybe (ForbidTypeClasses []) #-}
 forbidMaybe :: Int -> Int
 forbidMaybe n = useMaybe Nothing - n
 
 -- Stop does not allocate, but Step has a Fuse annotation.
 {-# ANN fusible (PermitConstructions []) #-}
+{-# ANN fusible (ForbidPatternMatches []) #-}
+{-# ANN fusible (ForbidTypeClasses []) #-}
 fusible :: Int -> Int
 fusible n = useAny (Stop :: Step Int Int) + n
 
 -- GHC floats the constant Just 5 to a top-level binding, which is a static
 -- closure, so its constructions are not reported.
 {-# ANN staticJust (PermitConstructions []) #-}
+{-# ANN staticJust (ForbidPatternMatches []) #-}
+{-# ANN staticJust (ForbidTypeClasses []) #-}
 staticJust :: Int -> Int
 staticJust n = addMaybe n (Just 5)
 
 -- The constructions in a top-level thunk are reported.
 {-# ANN cafJust (PermitConstructions []) #-}
+{-# ANN cafJust (ForbidPatternMatches []) #-}
+{-# ANN cafJust (ForbidTypeClasses []) #-}
 cafJust :: Int -> Int
 cafJust n = useMaybe (Just 5) + n
 
 -- A match is reported.
 {-# ANN matchBool (PermitPatternMatches []) #-}
+{-# ANN matchBool (ForbidConstructions []) #-}
+{-# ANN matchBool (ForbidTypeClasses []) #-}
 matchBool :: Int -> Int
 matchBool n = if getBool n then 1 else 2
 
@@ -85,6 +99,7 @@ matchBool n = if getBool n then 1 else 2
 
 {-# ANN coerce (PermitPatternMatches []) #-}
 {-# ANN coerce (PermitConstructions []) #-}
+{-# ANN coerce (ForbidTypeClasses []) #-}
 coerce :: Int -> Word
 coerce x = unsafeCoerce x + 1
 
@@ -95,6 +110,7 @@ coerce x = unsafeCoerce x + 1
 -- The error branch is cold.
 {-# ANN coldError (PermitConstructions []) #-}
 {-# ANN coldError (PermitTypeClasses []) #-}
+{-# ANN coldError (ForbidPatternMatches []) #-}
 coldError :: Int -> Int
 coldError n =
     if n > 100 then error ("too big: " ++ show n) else useMaybe (Just n)
@@ -103,11 +119,14 @@ coldError n =
 -- every call, so the IP class is reported.
 {-# ANN hotStack (PermitConstructions []) #-}
 {-# ANN hotStack (PermitTypeClasses []) #-}
+{-# ANN hotStack (ForbidPatternMatches []) #-}
 hotStack :: Int -> Int
 hotStack n = withStack (n + 1)
 
 -- The exception is caught for every element, so the throw is not cold.
 {-# ANN caught (PermitConstructions []) #-}
+{-# ANN caught (ForbidPatternMatches []) #-}
+{-# ANN caught (ForbidTypeClasses []) #-}
 caught :: Int -> IO Int
 caught n = go 0 0
 
@@ -122,11 +141,15 @@ caught n = go 0 0
 
 -- applyTo may catch the exception, so the throw is not cold.
 {-# ANN lambdaArg (PermitConstructions []) #-}
+{-# ANN lambdaArg (ForbidPatternMatches []) #-}
+{-# ANN lambdaArg (ForbidTypeClasses []) #-}
 lambdaArg :: Int -> Int
 lambdaArg n = applyTo (\x -> if x > n then error "big" else x + 1) n
 
 -- A loop without an exit is not cold.
 {-# ANN noExit (PermitConstructions []) #-}
+{-# ANN noExit (ForbidPatternMatches []) #-}
+{-# ANN noExit (ForbidTypeClasses []) #-}
 noExit :: IORef Int -> IO a
 noExit ref = go 0
 

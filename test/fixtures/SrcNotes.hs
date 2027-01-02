@@ -9,11 +9,15 @@ import Fusion.Plugin.Types
 import SrcNotesLib (wrapped, describe)
 
 {-# ANN viaLib (PermitConstructions [''Maybe]) #-}
+{-# ANN viaLib (ForbidPatternMatches []) #-}
+{-# ANN viaLib (ForbidTypeClasses []) #-}
 {-# NOINLINE viaLib #-}
 viaLib :: Int -> Int
 viaLib n = wrapped n * 2
 
 {-# ANN viaClass (PermitTypeClasses [''Show]) #-}
+{-# ANN viaClass (ForbidPatternMatches []) #-}
+{-# ANN viaClass (ForbidConstructions []) #-}
 {-# NOINLINE viaClass #-}
 viaClass :: Int -> Int
 viaClass x = describe x * 2

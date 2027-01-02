@@ -8,6 +8,8 @@ import Types
 
 {-# ANN fuseNothing (FuseOnly []) #-}
 {-# ANN fuseNothing (ForbidConstructions [''Sum]) #-}
+{-# ANN fuseNothing (ForbidPatternMatches []) #-}
+{-# ANN fuseNothing (ForbidTypeClasses []) #-}
 fuseNothing :: Int -> Int -> Int
 fuseNothing x y = consume (Sum1 x y) + consume (Sum2 y) + consume (Sum1 y x)
 
@@ -18,6 +20,8 @@ fuseNothing x y = consume (Sum1 x y) + consume (Sum2 y) + consume (Sum1 y x)
 
 {-# ANN ignoreFuse (IgnoreFuse [''Sum]) #-}
 {-# ANN ignoreFuse (ForbidConstructions [''Sum]) #-}
+{-# ANN ignoreFuse (ForbidPatternMatches []) #-}
+{-# ANN ignoreFuse (ForbidTypeClasses []) #-}
 ignoreFuse :: Int -> Int -> Int
 ignoreFuse x y = consume (Sum1 x y) + consume (Sum2 y) + consume (Sum1 y x)
 
@@ -30,6 +34,8 @@ data Local = Local1 Int Int | Local2 Int
 
 -- The type is not annotated, and there is no AddFuse annotation.
 {-# ANN notFusible (ForbidConstructions [''Local]) #-}
+{-# ANN notFusible (ForbidPatternMatches []) #-}
+{-# ANN notFusible (ForbidTypeClasses []) #-}
 notFusible :: Int -> Int -> Int
 notFusible x y =
     consume (Local1 x y) + consume (Local2 y) + consume (Local1 y x)
@@ -43,6 +49,8 @@ notFusible x y =
 -- eliminated.
 {-# ANN onlyLocal (FuseOnly [''Local]) #-}
 {-# ANN onlyLocal (ForbidConstructions [''Sum, ''Local]) #-}
+{-# ANN onlyLocal (ForbidPatternMatches []) #-}
+{-# ANN onlyLocal (ForbidTypeClasses []) #-}
 onlyLocal :: Int -> Int -> Int
 onlyLocal x y =
     consume (Sum1 x y) + consume (Sum2 y) + consume (Sum1 y x)

@@ -93,6 +93,7 @@ import Fusion.Plugin.Common
 #define MAX_CORE_SIZE_FM Map.Map String MaxCoreSize
 #define DUMP_CORE_FM Map.Map String DumpCore
 #define PERMIT_CALLS_FM Map.Map String PermitCalls
+#define CHECK_FUSION_FM Map.Map String CheckFusion
 
 #if MIN_VERSION_ghc(8,6,0)
 
@@ -824,6 +825,30 @@ permittedNames allBinds thisModule n =
             Just g | getName g `notElem` seen ->
                 (getName g :) <$> definedBy (getName g : seen) (getName g)
             _ -> return []
+
+-- | The names that stand for the functions of the 'PermitCalls' annotation
+-- of a binding (see 'permittedNames'). The names that are not functions are
+-- left out; 'reportInspected' reports them as errors.
+permittedCallNames
+    :: [(CoreBndr, CoreExpr)] -> PERMIT_CALLS_FM -> CoreBndr -> CoreM [Name]
+permittedCallNames allBinds callAnns b =
+    case lookupBinderAnn b callAnns of
+        Nothing -> return []
+        Just (PermitCalls thNames) -> do
+            names <- resolveTHNames thNames
+            let thisModule = nameModule_maybe (getName b)
+            concat
+                <$> mapM (permittedNames allBinds thisModule)
+                        (filter isVarName names)
+
+-- | The top-level bindings without the functions that a binding permits the
+-- calls to. Such a function is not inlined, so its body is not a part of the
+-- binding, and the closure of the binding (see 'binderClosure') stops at it.
+-- The binding itself is kept, even if it permits the calls to itself.
+closureBindings
+    :: [(CoreBndr, CoreExpr)] -> CoreBndr -> [Name] -> [(CoreBndr, CoreExpr)]
+closureBindings allBinds b names =
+    filter (\(v, _) -> v == b || not (any (isCallTo v) names)) allBinds
 
 -- | The callee of a call boundary as shown in a report: a function that a
 -- Permit list can name, qualified with its module, without generated
@@ -1570,10 +1595,12 @@ consumedFusibleTyCons fuseAnns e0 =
 reportInspected
     :: DynFlags -> ReportMode -> Bool -> Bool -> Bool -> [TyCon] -> UNIQ_FM
     -> INSPECT_PM_FM -> INSPECT_CONSTR_FM -> PERMIT_CALLS_FM
-    -> [(CoreBndr, CoreExpr)] -> CoreBind -> CoreM (Int, Bool)
+    -> [(CoreBndr, CoreExpr)] -> [(CoreBndr, CoreExpr)] -> CoreBind
+    -> CoreM (Int, Bool)
 reportInspected
         dflags reportMode inspectFused inspectUnboxed inspectBoundaries
-        localTyCons anns pmAnns constrAnns callAnns allBinds (NonRec b _)
+        localTyCons anns pmAnns constrAnns callAnns allBinds closureBinds
+        (NonRec b _)
     | subsumedBySameName allBinds b = return (0, False)
     | otherwise = do
         calls <- permitCalls (lookupBinderAnn b callAnns)
@@ -1674,11 +1701,11 @@ reportInspected
                     $ concatMap
                         (\(v, e) ->
                             containsAnns dflags isInteresting
-                                (boundaryEligibleBinder allBinds b v e)
+                                (boundaryEligibleBinder closureBinds b v e)
                                 dropZeroCost
                                 (memberColdState (cold && permit) hot loops v)
                                 (NonRec v e))
-                        (binderClosure allBinds b)
+                        (binderClosure closureBinds b)
         let allHits = hitsWith True True True
             -- The hits at the call boundaries of the permitted functions are
             -- allowed, except the Fuse types.
@@ -1733,8 +1760,8 @@ reportInspected
     isLeftOutBoundary ctx = not inspectBoundaries && isBoundary ctx
 
     -- Evaluated only with a Permit list.
-    hot = hotMembers allBinds b
-    loops = closureLoops allBinds b
+    hot = hotMembers closureBinds b
+    loops = closureLoops closureBinds b
 
     -- Warn about "permit" (allowlist) entries that never occur in the
     -- binding, so that stale types can be pruned from the permit list. The
@@ -1805,7 +1832,7 @@ reportInspected
         let excluded = niExclusion ni
             tycons = DL.nub
                    $ concatMap (consumedFusibleTyCons anns . snd)
-                               (binderClosure allBinds b)
+                               (binderClosure closureBinds b)
             reported = filter ((`notElem` excluded) . getName) tycons
         unless (null reported) $
             putMsgS $ "fusion-plugin: "
@@ -1865,7 +1892,7 @@ reportInspected
             uniqBinders patternMatches showHitDetails
         showInfo b dflags reportMode "CONSTRUCT"
             uniqConstr constrs showHitDetails
-reportInspected _ _ _ _ _ _ _ _ _ _ _ (Rec _) =
+reportInspected _ _ _ _ _ _ _ _ _ _ _ _ (Rec _) =
     error "reportInspected: expecting only NonRec binders"
 
 -------------------------------------------------------------------------------
@@ -2162,6 +2189,7 @@ data InspectAnns = InspectAnns
     , iaSizes          :: MAX_CORE_SIZE_FM
     , iaDumps          :: DUMP_CORE_FM
     , iaCalls          :: PERMIT_CALLS_FM
+    , iaChecks         :: CHECK_FUSION_FM
     }
 
 -- binderAnnKeys is shared with lookupBinderAnn and this function so that both
@@ -2178,7 +2206,7 @@ failOnUnmatchedAnns dflags pkgName modName allTopBinds allBinds anns = do
                 ( Map.keys (iaPatternMatches anns)
                ++ Map.keys (iaConstructions anns) ++ Map.keys (iaClasses anns)
                ++ Map.keys (iaSizes anns) ++ Map.keys (iaDumps anns)
-               ++ Map.keys (iaCalls anns) )
+               ++ Map.keys (iaCalls anns) ++ Map.keys (iaChecks anns) )
     mapM_
         (\k ->
             putMsgS $ "fusion-plugin: " ++ k
@@ -2210,12 +2238,26 @@ fusionReport mesg reportMode runInspect opts guts = do
             if runInspect
             then getAnnotationsByStableName name deserializeWithData guts
             else return Map.empty
-    pmAnns    <- getAnns "InspectPatternMatches"
-    constrAnns <- getAnns "InspectConstructions"
+    pmAnns0    <- getAnns "InspectPatternMatches"
+    constrAnns0 <- getAnns "InspectConstructions"
     sizeAnns  <- getAnns "MaxCoreSize"
     dumpAnns  <- getAnns "DumpCore"
-    classAnns <- getAnns "InspectTypeClasses"
+    classAnns0 <- getAnns "InspectTypeClasses"
     callAnns  <- getAnns "PermitCalls"
+    checkAnns <- getAnns "CheckFusion"
+    -- A binding with any inspection annotation, or with 'CheckFusion', is
+    -- inspected for the pattern matches, the constructions and the type
+    -- classes. A kind without an annotation on the binding gets an empty
+    -- Permit list, so that all of its occurrences are reported.
+    let inspected =
+            Map.unions
+                [ () <$ pmAnns0, () <$ constrAnns0, () <$ classAnns0
+                , () <$ callAnns, () <$ (checkAnns :: CHECK_FUSION_FM) ]
+        withDefault :: a -> Map.Map String a -> Map.Map String a
+        withDefault d m = Map.union m (d <$ inspected)
+        pmAnns = withDefault (PermitPatternMatches []) pmAnns0
+        constrAnns = withDefault (PermitConstructions []) constrAnns0
+        classAnns = withDefault (PermitTypeClasses []) classAnns0
     let inspectAnns = InspectAnns
             { iaPatternMatches = pmAnns
             , iaConstructions  = constrAnns
@@ -2223,11 +2265,11 @@ fusionReport mesg reportMode runInspect opts guts = do
             , iaSizes          = sizeAnns
             , iaDumps          = dumpAnns
             , iaCalls          = callAnns
+            , iaChecks         = checkAnns
             }
     let anyInspect =
             runInspect
-                && (   not (Map.null pmAnns) || not (Map.null constrAnns)
-                    || not (Map.null callAnns))
+                && (not (Map.null pmAnns) || not (Map.null constrAnns))
         anyInspectClasses = runInspect && not (Map.null classAnns)
         anyMaxCoreSize = runInspect && not (Map.null sizeAnns)
         anyDumpCore = runInspect && not (Map.null dumpAnns)
@@ -2288,17 +2330,21 @@ fusionReport mesg reportMode runInspect opts guts = do
             sizeAnns  = iaSizes iAnns
             dumpAnns  = iaDumps iAnns
             callAnns  = iaCalls iAnns
+        closureBinds <-
+            closureBindings allBinds b
+                <$> permittedCallNames allBinds callAnns b
         (n1, advised) <- if runInspect
               then reportInspected
                        dflags reportMode (optionsInspectFused opts)
                        (optionsInspectUnboxed opts)
                        (optionsInspectBoundaries opts)
                        (mg_tcs guts) anns pmAnns constrAnns callAnns
-                       allBinds bind
+                       allBinds closureBinds bind
               else return (0, False)
         n2 <- if runInspect
               then reportInspectedClasses
-                       dflags reportMode (mg_tcs guts) classAnns allBinds bind
+                       dflags reportMode (mg_tcs guts) classAnns closureBinds
+                       bind
               else return 0
         n3 <- if runInspect
               then reportCoreSize reportMode sizeAnns allBinds bind
