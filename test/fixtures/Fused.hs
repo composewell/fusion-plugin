@@ -10,6 +10,7 @@ import Types
 
 {-# ANN fused (ForbidPatternMatches [''Sum]) #-}
 {-# ANN fused (ForbidConstructions [''Sum]) #-}
+{-# ANN fused (ForbidTypeClasses []) #-}
 fused :: Int -> Int -> Int
 fused x y = consume (Sum1 x y) + consume (Sum2 y) + consume (Sum1 y x)
 
@@ -24,6 +25,7 @@ data Local = Local1 Int Int | Local2 Int
 {-# ANN addFuse (AddFuse [''Local]) #-}
 {-# ANN addFuse (ForbidPatternMatches [''Local]) #-}
 {-# ANN addFuse (ForbidConstructions [''Local]) #-}
+{-# ANN addFuse (ForbidTypeClasses []) #-}
 addFuse :: Int -> Int -> Int
 addFuse x y =
     consume (Local1 x y) + consume (Local2 y) + consume (Local1 y x)

@@ -3,4 +3,4 @@ packages:
 - '.'
 extra-deps:
   - git: https://github.com/composewell/fusion-plugin-types.git
-    commit: d49aa43cf7edc7c492692c5312029e381c60bb57
+    commit: 0fa1265d41a6e9b02990eab016378f2ed307fb53

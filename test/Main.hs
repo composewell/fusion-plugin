@@ -407,7 +407,6 @@ tests root =
             ++ "; at the calls to Callees.lookupRef: ["
             ++ maybeType ++ ", " ++ intType ++ "]"
             ++ readMutVar
-        , "ioCallPermitted: " ++ patternMatches [intType] ++ readMutVar
         , "readHandleForbidden: found forbidden constructions at the calls"
             ++ " to " ++ hGetBufSome1 ++ ": [" ++ intType ++ "]"
         , "readHandleForbidden: found forbidden pattern matches at the calls"
@@ -418,8 +417,10 @@ tests root =
             ++ " Callees.useMaybe: [" ++ maybeType ++ "]"
         , "forbidCall: redundant PermitCalls entries (safe to remove):"
             ++ " [Callees.useMaybe]"
-        , "callsOnly: redundant PermitCalls entries (safe to remove):"
-            ++ " [Callees.useMaybe]"
+        , "defaultKinds: found forbidden constructions at the calls to"
+            ++ " Callees.useAny: [" ++ maybeType ++ ", " ++ intType ++ "]"
+        , "checkOnly: found forbidden constructions at the calls to"
+            ++ " Callees.useAny: [" ++ maybeType ++ ", " ++ intType ++ "]"
         ]
 
     wrapper =
@@ -475,7 +476,7 @@ tests root =
         ]
     justNotes =
         " at " ++ fixturePath "SrcNotesLib" ++ ":11:1-30, "
-            ++ fixturePath "SrcNotes" ++ ":14:1-24"
+            ++ fixturePath "SrcNotes" ++ ":16:1-24"
     srcNoteClassLines =
         [ ( "    " ++ showClass ++ " at " ++ fixturePath "SrcNotesLib"
                 ++ ":19:1-32,"

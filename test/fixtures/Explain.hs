@@ -20,5 +20,6 @@ failShow x = error (show x)
 -- Char does not occur. Show occurs only in cold code, and Eq does not occur.
 {-# ANN explained (PermitConstructions [''Int, ''Maybe, ''Big, ''Char]) #-}
 {-# ANN explained (PermitTypeClasses [''Show, ''Eq]) #-}
+{-# ANN explained (ForbidPatternMatches []) #-}
 explained :: Int -> Int
 explained n = if n > 100 then failShow (Big n) else useMaybe Nothing + n

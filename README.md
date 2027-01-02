@@ -111,19 +111,30 @@ a violation is found the plugin will complain providing details of the
 violation. When the `werror` plugin option is used it will fail the
 compilation on violation.
 
-The two annotation types are independent, so a single binding may carry
-one of each to inspect both the constructing and the scrutinizing
-position at once. All the examples below use the construction variant;
+A binding with any inspection annotation is checked for three kinds of
+occurrences: the pattern matches, the constructions and the type class
+dictionaries (see below). A kind without an annotation on the binding has
+an empty `Permit...` list, so that all of its occurrences are reported. To
+check a binding that does not permit anything, annotate it with
+`CheckFusion`:
+```haskell
+{-# ANN function CheckFusion #-}
+```
+To leave a kind unchecked, give it an empty `Forbid...` list, for example
+`ForbidTypeClasses []`. Most examples below use the construction variant;
 each has an analogous `...PatternMatches` counterpart.
 
 ```haskell
 {-# LANGUAGE TemplateHaskellQuotes #-}
 
-import Fusion.Plugin.Types (InspectConstructions(..), InspectPatternMatches(..))
+import Fusion.Plugin.Types
+    (CheckFusion(..), InspectConstructions(..), InspectPatternMatches(..))
 ```
 
-The whole system reduces to five simple rules:
+The whole system reduces to six simple rules:
 
+* A binding with any inspection annotation is checked for all three kinds,
+  and a kind without an annotation has an empty `Permit...` list.
 * A type explicitly listed in a `Forbid...` annotation is **always reported**
   (forbidden).
 * A type explicitly listed in a `Permit...` annotation is **always allowed**
@@ -140,11 +151,13 @@ The whole system reduces to five simple rules:
 ### Forbidding Only Selected Types
 
 Disallow only the specified types and allow the rest, irrespective of the
-`Fuse` annotation. To check both constructions and pattern matches, attach one
-annotation of each type to the binding.
+`Fuse` annotation. A `Forbid...` list applies to one kind, and the other
+kinds of the binding are still checked with empty `Permit...` lists. To
+forbid only some types in all kinds, give each kind a `Forbid...` list:
 ```haskell
 {-# ANN function (ForbidConstructions [''Step]) #-}
 {-# ANN function (ForbidPatternMatches [''Step]) #-}
+{-# ANN function (ForbidTypeClasses []) #-}
 function2 :: ...
 ```
 
@@ -156,30 +169,27 @@ annotation are then forbidden on top of them. With this option
 ghc-options: -fplugin-opt=Fusion.Plugin:inspect-fused
 ```
 
-Report the listed types only where they are constructed:
+Report the listed types only where they are constructed, and nothing else:
 ```haskell
 {-# ANN function (ForbidConstructions [''Step]) #-}
-```
-
-Report the listed types only where they are pattern-matched:
-```haskell
-{-# ANN function (ForbidPatternMatches [''Step]) #-}
+{-# ANN function (ForbidPatternMatches []) #-}
+{-# ANN function (ForbidTypeClasses []) #-}
 ```
 
 ### Permitting Only Selected Types
 
-Allow only the specified types and disallow all others. To check both
-constructions and pattern matches, attach one annotation of each type to the
-binding.
+Allow only the specified types and disallow all others. A kind without
+an annotation is checked in the same way with an empty list.
 ```haskell
 {-# ANN function (PermitConstructions [''Int, ''IO]) #-}
 {-# ANN function (PermitPatternMatches [''Int, ''IO]) #-}
 function3 :: ...
 ```
 
-To report every constructed type used within a function:
+To report every type that is constructed or pattern matched within a
+function, and every type class:
 ```haskell
-{-# ANN function (PermitConstructions []) #-}
+{-# ANN function CheckFusion #-}
 function4 :: ...
 ```
 
@@ -212,12 +222,15 @@ A function in the list allows the constructions passed to the function,
 directly or as fields of a constructor, and the matches on its result,
 including the fields of the result. The annotation applies to the
 `PermitPatternMatches` and `PermitConstructions` annotations of the
-binding. A `Forbid...` list reports only its types, and it reports them at
-the calls too, so `PermitCalls` does not change what it reports. A worker
-or a specialization of the function, such as `$whGetBuf`, counts as the
-function. GHC defines many IO functions as a cast of a generated function,
-for example `hGetBufSome` as a cast of `hGetBufSome1`, and the callers call
-the generated function. Naming `'hGetBufSome` also allows the calls to
+binding, including the empty lists of a kind without an annotation. The
+body of a listed function of the current module is not inspected as a part
+of the binding, because the function is not inlined. A `Forbid...` list
+reports only its types, and it reports them at the calls too, so
+`PermitCalls` does not change what it reports. A worker or a specialization
+of the function, such as `$whGetBuf`, counts as the function. GHC defines
+many IO functions as a cast of a generated function, for example
+`hGetBufSome` as a cast of `hGetBufSome1`, and the callers call the
+generated function. Naming `'hGetBufSome` also allows the calls to
 `hGetBufSome1`, and the report shows the generated name. In the same way, a
 function of another module whose definition only calls another function and
 returns its result stands for that function too. For example, `hPutBuf` is
@@ -238,7 +251,8 @@ fusion-plugin: f: found forbidden constructions [M.T]; at the calls to N.g: [GHC
 ```
 If there is no occurrence at a call to a permitted function, in pattern
 matches or in constructions, the function is reported as a redundant entry.
-So on a binding without a Permit list, all the functions are redundant.
+So on a binding with `Forbid...` lists for both the pattern matches and the
+constructions, all the functions are redundant.
 
 ### Names and Annotations that are Errors
 
@@ -365,9 +379,10 @@ build without it.
 ### Inspecting type class dictionaries
 
 To check the presence or absence of type classes in the Core of a binding,
-annotate it with `InspectTypeClasses`. A type class appears in Core as a
-dictionary argument; a class that survives to Core usually means a dictionary
-that failed to specialize away.
+annotate it with `InspectTypeClasses`. A binding with another inspection
+annotation is checked with an empty `PermitTypeClasses` list. A type class
+appears in Core as a dictionary argument; a class that survives to Core
+usually means a dictionary that failed to specialize away.
 
 ```haskell
 {-# LANGUAGE TemplateHaskellQuotes #-}
@@ -451,8 +466,8 @@ The plugin prints these messages. Only the first two can fail the build:
   `NOINLINE` pragma keeps the binding.
 * A redundant entry of a `Permit...` list. This does not fail the build,
   even with `werror`.
-* A note that a binding with an `InspectConstructions` annotation uses a
-  variable of a `Fuse` type. The binding does not construct the value, so
+* A note that a binding whose constructions are checked uses a variable
+  of a `Fuse` type. The binding does not construct the value, so
   this is not a violation.
 * A `NOINLINE` pragma that prevents the plugin from inlining a binding that
   constructs or matches a `Fuse` type. The plugin also dumps the Core of the

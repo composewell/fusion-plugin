@@ -44,6 +44,8 @@ useMaybe2 m k = maybe k (+ k) m
 
 -- The matches on the result of the IO call are at its call boundary.
 {-# ANN ioCall (PermitPatternMatches []) #-}
+{-# ANN ioCall (ForbidConstructions []) #-}
+{-# ANN ioCall (ForbidTypeClasses []) #-}
 ioCall :: IORef Int -> Int -> IO Int
 ioCall ref n = do
     r <- lookupRef ref n
@@ -53,6 +55,8 @@ ioCall ref n = do
 
 {-# ANN ioCallPermitted (PermitPatternMatches []) #-}
 {-# ANN ioCallPermitted (PermitCalls ['lookupRef]) #-}
+{-# ANN ioCallPermitted (ForbidConstructions []) #-}
+{-# ANN ioCallPermitted (ForbidTypeClasses []) #-}
 ioCallPermitted :: IORef Int -> Int -> IO Int
 ioCallPermitted ref n = do
     r <- lookupRef ref n
@@ -63,18 +67,24 @@ ioCallPermitted ref n = do
 -- The Int is a field of the Just passed to useMaybe.
 {-# ANN pureCall (PermitConstructions []) #-}
 {-# ANN pureCall (PermitCalls ['useMaybe]) #-}
+{-# ANN pureCall (ForbidPatternMatches []) #-}
+{-# ANN pureCall (ForbidTypeClasses []) #-}
 pureCall :: Int -> Int
 pureCall n = useMaybe (Just (n + 1))
 
 -- The Just is passed to the worker of sumPair.
 {-# ANN workerCall (PermitConstructions []) #-}
 {-# ANN workerCall (PermitCalls ['sumPair]) #-}
+{-# ANN workerCall (ForbidPatternMatches []) #-}
+{-# ANN workerCall (ForbidTypeClasses []) #-}
 workerCall :: Int -> Int
 workerCall n = sumPair (n, n) (Just n)
 
 -- m is passed only to useMaybe2.
 {-# ANN letBound (PermitConstructions []) #-}
 {-# ANN letBound (PermitCalls ['useMaybe2]) #-}
+{-# ANN letBound (ForbidPatternMatches []) #-}
+{-# ANN letBound (ForbidTypeClasses []) #-}
 letBound :: Int -> Int
 letBound n =
     let m = Just (n * 2)
@@ -84,6 +94,7 @@ letBound n =
 {-# ANN readHandle (PermitConstructions []) #-}
 {-# ANN readHandle (PermitPatternMatches []) #-}
 {-# ANN readHandle (PermitCalls ['hGetBufSome]) #-}
+{-# ANN readHandle (ForbidTypeClasses []) #-}
 readHandle :: Handle -> Ptr Word8 -> Int -> IO Int
 readHandle h buf n = do
     k <- hGetBufSome h buf (n + 1)
@@ -92,6 +103,7 @@ readHandle h buf n = do
 -- The same hits without the PermitCalls annotation.
 {-# ANN readHandleForbidden (PermitConstructions []) #-}
 {-# ANN readHandleForbidden (PermitPatternMatches []) #-}
+{-# ANN readHandleForbidden (ForbidTypeClasses []) #-}
 readHandleForbidden :: Handle -> Ptr Word8 -> Int -> IO Int
 readHandleForbidden h buf n = do
     k <- hGetBufSome h buf (n + 2)
@@ -100,17 +112,23 @@ readHandleForbidden h buf n = do
 -- Step has a Fuse annotation.
 {-# ANN fusibleCall (PermitConstructions []) #-}
 {-# ANN fusibleCall (PermitCalls ['useAny]) #-}
+{-# ANN fusibleCall (ForbidPatternMatches []) #-}
+{-# ANN fusibleCall (ForbidTypeClasses []) #-}
 fusibleCall :: Int -> Int
 fusibleCall n = useAny (Stop :: Step Int Int) * n
 
 {-# ANN staleFunction (PermitConstructions []) #-}
 {-# ANN staleFunction (PermitCalls ['useAny]) #-}
+{-# ANN staleFunction (ForbidPatternMatches []) #-}
+{-# ANN staleFunction (ForbidTypeClasses []) #-}
 staleFunction :: Int -> Int
 staleFunction n = n * 3 + 1
 
 -- A Forbid list reports its types at the permitted calls too.
 {-# ANN forbidCall (ForbidConstructions [''Maybe]) #-}
 {-# ANN forbidCall (PermitCalls ['useMaybe]) #-}
+{-# ANN forbidCall (ForbidPatternMatches []) #-}
+{-# ANN forbidCall (ForbidTypeClasses []) #-}
 forbidCall :: Int -> Int
 forbidCall n = useMaybe (Just (n + 2))
 
@@ -118,3 +136,19 @@ forbidCall n = useMaybe (Just (n + 2))
 {-# ANN callsOnly (PermitCalls ['useMaybe]) #-}
 callsOnly :: Int -> Int
 callsOnly n = useMaybe (Just (n + 3))
+
+-- The constructions are checked without an annotation for them.
+{-# ANN defaultKinds (PermitPatternMatches []) #-}
+defaultKinds :: Int -> Int
+defaultKinds n = useAny (Just (n + 4))
+
+-- All kinds are checked, and nothing is permitted.
+{-# ANN checkOnly CheckFusion #-}
+checkOnly :: Int -> Int
+checkOnly n = useAny (Just (n + 5))
+
+{-# ANN checkPermitted CheckFusion #-}
+{-# ANN checkPermitted (PermitCalls ['useAny]) #-}
+checkPermitted :: Int -> Int
+checkPermitted n = useAny (Just (n + 6))
+
